@@ -1,0 +1,504 @@
+/// Tests for the window's shared parts: layout, lists, messages and the review sheet.
+namespace bringgui
+
+/// One headless frame: what it draws, and the last message a click sent.
+priv struct parts_test_Shell {
+    gui: Gui = Gui {}
+    state: bringcore.State = bringcore.State {}
+    lanes: Vec<bringcore.LaneQuota> = []
+    projects: Vec<bringcore.Project> = []
+    now_ms: i64 = 1_000_000i64
+    last: Option<GuiMsg> = .None
+    taken: u64 = 0u64
+}
+
+priv fn parts_test_draw(a: parts_test_Shell, mut v: ui.View<GuiMsg>) {
+    gui_draw(a.gui.clone(), a.state.clone(), a.lanes.clone(), a.projects.clone(), a.now_ms, mut v)
+}
+
+priv fn parts_test_on(mut a: parts_test_Shell, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    a.last = .Some(msg)
+    a.taken = a.taken + 1u64
+    cmds
+}
+
+priv fn parts_test_frame(a: parts_test_Shell, vw: f32, vh: f32) -> ui.Scene<GuiMsg> {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, vw, vh)
+    let sh = ui.FakeShell {}
+    let _ = sc.step_with(a, mut sh, ui.OutlineText {}, parts_test_draw)
+    sc
+}
+
+priv fn parts_test_click(mut sc: ui.Scene<GuiMsg>, mut a: parts_test_Shell, id: ui.Id) {
+    sc.input_with(mut a, .Activate { id }, parts_test_draw, parts_test_on)
+}
+
+priv fn parts_test_near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+priv fn parts_test_node_text(d: ui.engine.Decl, i: u64) -> str {
+    let at = d.text_at[i].to_u64()
+    let len = d.text_len[i].to_u64()
+    std.bytes.to_str(d.bytes[at..(at + len)]) ?? ""
+}
+
+/// Every text and button label in the frame, joined with `|`.
+priv fn parts_test_all_text(d: ui.engine.Decl) -> str {
+    let out = ""
+    for i in 0..d.len() {
+        if d.kind[i] == ui.engine.Kind.Text || d.kind[i] == ui.engine.Kind.Button {
+            out = "$out${parts_test_node_text(d, i)}|"
+        }
+    }
+    out
+}
+
+priv fn parts_test_has(d: ui.engine.Decl, needle: str) -> bool {
+    parts_test_all_text(d).contains(needle)
+}
+
+priv fn parts_test_chat(id: str, title: str, project: str, archived: bool, last_ms: i64, unread: u64) -> bringcore.Chat {
+    bringcore.Chat {
+        id: id.clone()
+        title: title.clone()
+        project: project.clone()
+        archived
+        last_ms
+        brain: bringcore.Brain { lane: .Claude, model: "sonnet" }
+        unread
+    }
+}
+
+priv fn parts_test_event(seq: u64, kind: bringcore.Kind, text: str) -> bringcore.Event {
+    bringcore.Event { seq, at_ms: 0i64, kind, text: text.clone() }
+}
+
+priv fn parts_test_with_turns(c: bringcore.Chat, turns: Vec<bringcore.Event>) -> bringcore.Chat {
+    bringcore.Chat { turns: turns.clone(), ..c.clone() }
+}
+
+priv fn parts_test_task(id: str, title: str, project: str, state: bringcore.TaskState, note: str) -> bringcore.Task {
+    bringcore.Task {
+        id: id.clone()
+        chat: ""
+        project: project.clone()
+        title: title.clone()
+        brief: ""
+        check: "true"
+        state
+        note: note.clone()
+    }
+}
+
+priv fn parts_test_lane(lane: bringcore.Lane, status: bringcore.Status, left: f64) -> bringcore.LaneQuota {
+    bringcore.LaneQuota { lane, status, five_hour_left: left, model: "sonnet" }
+}
+
+priv fn parts_test_state(chats: Vec<bringcore.Chat>, tasks: Vec<bringcore.Task>) -> bringcore.State {
+    bringcore.State { chats: chats.clone(), tasks: tasks.clone() }
+}
+
+test "desktop: 280 px sidebar, a centred chat column at most 760 px, lanes at its foot" {
+    let chats = [parts_test_chat("c1", "Sidebar polish", "fondly", false, 300i64, 0u64)].to_vec()
+    let tasks = [parts_test_task("t1", "sidebar-fix", "fondly", .Running, "")].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state(chats, tasks)
+        lanes: [parts_test_lane(.Od, .Surplus, 80.0)].to_vec()
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let side = sc.rect_of(ui.key("gui").child("body").child("sidebar"))
+    assert side is .Some(_)
+    if side is .Some(r) {
+        assert parts_test_near(r.w, 280.0)
+        assert r.x == 0.0
+    }
+    let chat = sc.rect_of(ui.key("gui").child("body").child("chat_zone").child("chat"))
+    assert chat is .Some(_)
+    if chat is .Some(r) {
+        assert r.w <= 760.5
+        assert r.w >= 600.0
+        let left = r.x - 280.0
+        let right = 1200.0 - (r.x + r.w)
+        assert (left - right).abs() < 20.0
+    }
+    let lanes = sc.rect_of(ui.key("gui").child("body").child("sidebar").child("lanes"))
+    assert lanes is .Some(_)
+    if lanes is .Some(r) { assert r.y + r.h >= 760.0 }
+    assert parts_test_has(sc.slab.v.decl, "surplus")
+}
+
+test "phone home: Home title, Inbox and Archived counts, Recents, 44 px controls" {
+    let chats = [
+        parts_test_chat("c1", "Sidebar polish", "fondly", false, 300i64, 1u64),
+        parts_test_chat("c2", "Old news", "ranger", true, 100i64, 0u64),
+    ].to_vec()
+    let tasks = [
+        parts_test_task("t1", "sidebar-fix", "fondly", .Ready, "diff"),
+        parts_test_task("t2", "broken", "fondly", .Failed, "boom"),
+        parts_test_task("t3", "busy", "fondly", .Running, ""),
+    ].to_vec()
+    let a = parts_test_Shell { state: parts_test_state(chats, tasks) }
+    let sc = parts_test_frame(a, 412.0, 900.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "Home")
+    assert parts_test_has(d, "Inbox 2")
+    assert parts_test_has(d, "Archived 1")
+    assert parts_test_has(d, "Recents")
+    assert parts_test_has(d, "Sidebar polish")
+    assert !parts_test_has(d, "Old news")
+    assert sc.rect_of(ui.key("gui").child("body")).is_none()
+    let newb = sc.rect_of(ui.key("gui").child("phone_home").child("bottom").child("new"))
+    assert newb is .Some(_)
+    if newb is .Some(r) { assert r.h >= 44.0 }
+    let search = sc.rect_of(ui.key("gui").child("phone_home").child("head").child("search"))
+    assert search is .Some(_)
+    if search is .Some(r) { assert r.h >= 44.0 }
+    let inbox = sc.rect_of(ui.key("gui").child("phone_home").child("inbox"))
+    assert inbox is .Some(_)
+    if inbox is .Some(r) { assert r.h >= 44.0 }
+}
+
+test "phone chat fills the screen and its Back control sends Home" {
+    let chats = [parts_test_chat("c1", "Sidebar polish", "fondly", false, 300i64, 0u64)].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state(chats, Vec.new())
+    }
+    let sc = parts_test_frame(a, 412.0, 900.0)
+    assert parts_test_has(sc.slab.v.decl, "Sidebar polish")
+    assert parts_test_has(sc.slab.v.decl, "fondly · sonnet")
+    assert sc.rect_of(ui.key("gui").child("body")).is_none()
+    let back = sc.rect_of(ui.key("gui").child("phone_chat").child("head").child("back"))
+    assert back is .Some(_)
+    if back is .Some(r) { assert r.h >= 44.0 }
+    parts_test_click(mut sc, mut a, ui.key("gui").child("phone_chat").child("head").child("back"))
+    assert a.last == .Some(GuiMsg.Home)
+    let send = sc.rect_of(ui.key("gui").child("phone_chat").child("composer").child("send"))
+    assert send is .Some(_)
+    if send is .Some(r) { assert r.h >= 44.0 }
+}
+
+test "the open chat shows its own messages and never another chat's" {
+    let mine = parts_test_with_turns(
+        parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64),
+        [parts_test_event(1u64, .UserSaid, "hello c1"), parts_test_event(2u64, .AgentText, "reply c1")].to_vec(),
+    )
+    let other = parts_test_with_turns(
+        parts_test_chat("c2", "Chat two", "fondly", false, 200i64, 0u64),
+        [parts_test_event(3u64, .AgentText, "secret two")].to_vec(),
+    )
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state([mine, other].to_vec(), Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "hello c1")
+    assert parts_test_has(d, "reply c1")
+    assert !parts_test_has(d, "secret two")
+}
+
+test "archived chats show only in the archived list" {
+    let chats = [
+        parts_test_chat("c1", "Live chat", "fondly", false, 300i64, 0u64),
+        parts_test_chat("c2", "Old news", "ranger", true, 100i64, 0u64),
+    ].to_vec()
+    let live = parts_test_Shell { state: parts_test_state(chats.clone(), Vec.new()) }
+    let live_sc = parts_test_frame(live, 1200.0, 800.0)
+    assert parts_test_has(live_sc.slab.v.decl, "Live chat")
+    assert !parts_test_has(live_sc.slab.v.decl, "Old news")
+    let old = parts_test_Shell {
+        gui: Gui { archived: true }
+        state: parts_test_state(chats, Vec.new())
+    }
+    let old_sc = parts_test_frame(old, 1200.0, 800.0)
+    assert parts_test_has(old_sc.slab.v.decl, "Old news")
+    assert !parts_test_has(old_sc.slab.v.decl, "Live chat")
+}
+
+test "empty state says what is missing" {
+    let a = parts_test_Shell {}
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "No chats")
+    assert parts_test_has(d, "No tasks")
+    assert parts_test_has(d, "No lanes")
+    assert parts_test_has(d, "Select a chat from the sidebar")
+}
+
+test "every chat message kind is drawn with its own label" {
+    let c = parts_test_with_turns(
+        parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64),
+        [
+            parts_test_event(1u64, .UserSaid, "hello there"),
+            parts_test_event(2u64, .AgentText, "answer one"),
+            parts_test_event(3u64, .AgentTool, "edit src/main.blood"),
+            parts_test_event(4u64, .TurnFailed, "quota"),
+        ].to_vec(),
+    )
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state([c].to_vec(), Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "You: hello there")
+    assert parts_test_has(d, "CTO: answer one")
+    assert parts_test_has(d, "Tool: edit src/main.blood")
+    assert parts_test_has(d, "Failed: quota")
+}
+
+test "a 5,000-message chat draws only the visible tail" {
+    let turns: Vec<bringcore.Event> = Vec.with_capacity<bringcore.Event>(5000u64)
+    for i in 0..5000u64 {
+        turns.push(parts_test_event(i + 1u64, .AgentText, "message ${i}"))
+    }
+    let c = parts_test_with_turns(
+        parts_test_chat("c1", "Long chat", "fondly", false, 300i64, 0u64),
+        turns,
+    )
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state([c].to_vec(), Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    assert sc.node_count() < 400u64
+    assert parts_test_has(sc.slab.v.decl, "message 4999")
+}
+
+test "a long title is cut with an ellipsis" {
+    let long = "A very long chat title that keeps going and going without stopping for anyone at all today"
+    let chats = [parts_test_chat("c1", long, "fondly", false, 300i64, 0u64)].to_vec()
+    let a = parts_test_Shell { state: parts_test_state(chats, Vec.new()) }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "…")
+    assert !parts_test_has(d, long)
+}
+
+test "the sidebar counts inbox and archived work" {
+    let chats = [
+        parts_test_chat("c1", "Live chat", "fondly", false, 300i64, 0u64),
+        parts_test_chat("c2", "Old news", "ranger", true, 100i64, 0u64),
+    ].to_vec()
+    let tasks = [
+        parts_test_task("t1", "ready work", "fondly", .Ready, "diff"),
+        parts_test_task("t2", "failed work", "fondly", .Failed, "boom"),
+        parts_test_task("t3", "running work", "fondly", .Running, ""),
+        parts_test_task("t4", "merged work", "fondly", .Merged, ""),
+    ].to_vec()
+    let a = parts_test_Shell { state: parts_test_state(chats, tasks) }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "Inbox 2")
+    assert parts_test_has(d, "Archived 1")
+}
+
+test "the brain menu leaves out agy" {
+    let chats = [parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64)].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state(chats, Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "claude")
+    assert parts_test_has(d, "codex")
+    assert parts_test_has(d, "zai")
+    assert parts_test_has(d, "free")
+    assert !parts_test_has(d, "agy")
+}
+
+test "a ready task's review sheet names it, shows the whole note, and sends Approve" {
+    let note = "The sidebar now keeps its selection by ID and the failing test is fixed. Reviewed the diff and it only touches the sidebar file and its test file, as the card asked."
+    let tasks = [parts_test_task("t1", "sidebar-fix", "fondly", .Ready, note)].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { review: "t1" }
+        state: parts_test_state(Vec.new(), tasks)
+        projects: [
+            bringcore.Project { name: "fondly", path: "/home/kevin/coding/fondly", merge: .Ask, autopilot: true },
+        ].to_vec()
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "sidebar-fix")
+    assert parts_test_has(d, note)
+    assert parts_test_has(d, "Approve")
+    let approve = sc.rect_of(ui.key("review").child("review_center").child("review_sheet").child("approve"))
+    assert approve is .Some(_)
+    parts_test_click(mut sc, mut a, ui.key("review").child("review_center").child("review_sheet").child("approve"))
+    assert a.last == .Some(GuiMsg.Approve { task: "t1" })
+    // One press approves once: no second message is sent behind it.
+    assert a.taken == 1u64
+}
+
+test "a failed task's review sheet has no Approve" {
+    let note = "check failed: boom"
+    let tasks = [parts_test_task("t2", "broken", "fondly", .Failed, note)].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { review: "t2" }
+        state: parts_test_state(Vec.new(), tasks)
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "broken")
+    assert parts_test_has(d, note)
+    assert !parts_test_has(d, "Approve")
+}
+
+test "the composer shows the project and model, all projects when empty" {
+    let one = parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64)
+    let all = parts_test_chat("c2", "All projects chat", "", false, 200i64, 0u64)
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state([one, all].to_vec(), Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    assert parts_test_has(sc.slab.v.decl, "fondly · sonnet")
+    let a2 = parts_test_Shell {
+        gui: Gui { chat: "c2" }
+        state: parts_test_state(
+            [
+                parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64),
+                parts_test_chat("c2", "All projects chat", "", false, 200i64, 0u64),
+            ].to_vec(),
+            Vec.new(),
+        )
+    }
+    let sc2 = parts_test_frame(a2, 1200.0, 800.0)
+    assert parts_test_has(sc2.slab.v.decl, "all projects · sonnet")
+}
+
+test "search filters the chat list by title" {
+    let chats = [
+        parts_test_chat("c1", "Alpha", "fondly", false, 300i64, 0u64),
+        parts_test_chat("c2", "Beta", "fondly", false, 200i64, 0u64),
+    ].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { search: "alp" }
+        state: parts_test_state(chats, Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let d = sc.slab.v.decl
+    assert parts_test_has(d, "Alpha")
+    assert !parts_test_has(d, "Beta")
+}
+
+test "clicking the Archived row asks to show the archived list" {
+    let chats = [parts_test_chat("c1", "Live chat", "fondly", false, 300i64, 0u64)].to_vec()
+    let a = parts_test_Shell { state: parts_test_state(chats, Vec.new()) }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    parts_test_click(mut sc, mut a, ui.key("gui").child("body").child("sidebar").child("archived"))
+    assert a.last == .Some(GuiMsg.ShowArchived { on: true })
+}
+
+test "clicking a task in the sidebar opens its review sheet" {
+    let tasks = [parts_test_task("t1", "sidebar-fix", "fondly", .Ready, "diff")].to_vec()
+    let a = parts_test_Shell { state: parts_test_state(Vec.new(), tasks) }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    parts_test_click(mut sc, mut a, ui.key("gui").child("body").child("sidebar").child("tasks").child("task0"))
+    assert a.last == .Some(GuiMsg.Review { task: "t1" })
+}
+
+test "clicking Send sends the draft to the open chat" {
+    let chats = [parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64)].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1", draft: "do the thing" }
+        state: parts_test_state(chats, Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    assert parts_test_has(sc.slab.v.decl, "do the thing")
+    parts_test_click(mut sc, mut a, ui.key("gui").child("body").child("chat_zone").child("chat").child("composer").child("send"))
+    assert a.last == .Some(GuiMsg.Say { chat: "c1", text: "do the thing" })
+}
+
+
+priv fn parts_test_tab(mut sc: ui.Scene<GuiMsg>, mut a: parts_test_Shell) {
+    sc.input_with(mut a, .Key { key: .Tab }, parts_test_draw, parts_test_on)
+}
+
+test "keyboard focus reaches a control and marks it with a ring, not colour alone" {
+    let chats = [parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64)].to_vec()
+    let a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state(chats, Vec.new())
+    }
+    let sc = parts_test_frame(a, 1200.0, 800.0)
+    let send = ui.key("gui").child("body").child("chat_zone").child("chat").child("composer").child("send")
+    parts_test_tab(mut sc, mut a)
+    assert !sc.focused().is_none()
+    assert sc.focus_visible()
+    let reached = false
+    for _i in 0..60u64 {
+        if sc.focused() == send { reached = true; break }
+        parts_test_tab(mut sc, mut a)
+    }
+    assert reached
+    // Focus is marked by the engine's ring: the focused control's style names its own id.
+    let d = sc.slab.v.decl
+    let node = d.find(send) ?? 0u32
+    let slot = d.style[node.to_u64()]
+    assert d.styles[slot.to_u64()].focus_for == send
+    // The phone layout marks focus the same way.
+    let phone_a = parts_test_Shell {
+        gui: Gui { chat: "c1" }
+        state: parts_test_state([parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64)].to_vec(), Vec.new())
+    }
+    let phone_sc = parts_test_frame(phone_a, 412.0, 900.0)
+    let phone_send = ui.key("gui").child("phone_chat").child("composer").child("send")
+    let phone_reached = false
+    for _i in 0..60u64 {
+        parts_test_tab(mut phone_sc, mut phone_a)
+        if phone_sc.focused() == phone_send { phone_reached = true; break }
+    }
+    assert phone_reached
+}
+
+/// Controls outside a viewport are clipped: this collects those that leave its edges.
+priv fn parts_test_outside(sc: ui.Scene<GuiMsg>, vw: f32, vh: f32) -> str {
+    let d = sc.slab.v.decl
+    let out = ""
+    for i in 0..d.len() {
+        if d.kind[i] != ui.engine.Kind.Button { continue }
+        let r = match sc.rect_of(d.id[i]) {
+            .Some(rect) => rect,
+            .None => continue,
+        }
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        if r.x < -0.5 || r.y < -0.5 || r.x + r.w > vw + 0.5 || r.y + r.h > vh + 0.5 {
+            out = "${out}[${i} x=${r.x} y=${r.y} w=${r.w} h=${r.h}]"
+        }
+    }
+    out
+}
+
+test "no control leaves the phone or desktop viewport, sheet included" {
+    let chats = [
+        parts_test_chat("c1", "Chat one", "fondly", false, 300i64, 0u64),
+        parts_test_chat("c2", "Old news", "ranger", true, 100i64, 0u64),
+    ].to_vec()
+    let tasks = [
+        parts_test_task("t1", "sidebar-fix", "fondly", .Ready, "diff"),
+        parts_test_task("t2", "broken", "fondly", .Failed, "boom"),
+    ].to_vec()
+    let lanes = [parts_test_lane(.Od, .Surplus, 80.0), parts_test_lane(.Codex, .Throttle, 20.0)].to_vec()
+    let phone_chat = parts_test_Shell {
+        gui: Gui { chat: "c1", review: "t1" }
+        state: parts_test_state(chats.clone(), tasks.clone())
+        lanes: lanes.clone()
+    }
+    let sc_phone = parts_test_frame(phone_chat, 412.0, 900.0)
+    assert parts_test_outside(sc_phone, 412.0, 900.0) == ""
+    let phone_home = parts_test_Shell { state: parts_test_state(chats.clone(), tasks.clone()) }
+    let sc_home = parts_test_frame(phone_home, 412.0, 900.0)
+    assert parts_test_outside(sc_home, 412.0, 900.0) == ""
+    let desktop = parts_test_Shell {
+        gui: Gui { chat: "c1", review: "t1" }
+        state: parts_test_state(chats, tasks)
+        lanes
+    }
+    let sc_desk = parts_test_frame(desktop, 1200.0, 800.0)
+    assert parts_test_outside(sc_desk, 1200.0, 800.0) == ""
+}
