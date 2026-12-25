@@ -1,0 +1,320 @@
+/// Tests for `app/bring/deliver.blood`: real Git on a bare local remote, and a fake `gh`
+/// provided as a Process layer so no real GitHub call ever runs.
+namespace bring
+
+/// Delegates every command to the system except `gh`, which answers from `mode`.
+priv layer DeliverGhProc(mode: u64): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "gh" { return deliver_t_gh(cmd, mode) }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+/// Fake `gh` answers. 0: all pass; 1: create fails; 2: no checks reported;
+/// 3: a check fails; 4: merge fails.
+priv fn deliver_t_gh(cmd: std.sys.Command, mode: u64) -> std.sys.Output {
+    if cmd.args.contains("create") {
+        assert cmd.args.contains("--head") && cmd.args.contains("--base")
+        assert cmd.args.contains("bring/c1")
+        if mode == 1u64 {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 },
+                stdout: "",
+                stderr: "boom: no auth\n",
+            }
+        }
+        return std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 },
+            stdout: "https://gh.test/o/r/pull/7\n",
+            stderr: "",
+        }
+    }
+    if cmd.args.contains("checks") {
+        assert cmd.args.contains("bring/c1")
+        if mode == 2u64 {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 },
+                stdout: "no checks reported on the 'bring/c1' branch\n",
+                stderr: "",
+            }
+        }
+        if mode == 3u64 {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 },
+                stdout: "X  tests  failing\n",
+                stderr: "",
+            }
+        }
+        return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "all checks passed\n", stderr: "" }
+    }
+    if cmd.args.contains("merge") {
+        if mode == 4u64 {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1u8 },
+                stdout: "",
+                stderr: "protected branch\n",
+            }
+        }
+        return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" }
+    }
+    std.sys.Output {
+        status: std.sys.Exit.Code { code: 4u8 },
+        stdout: "",
+        stderr: "fake gh: unexpected call\n",
+    }
+}
+
+priv fn deliver_t_git(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=bring")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=bring@localhost")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.Process.run(cmd)?
+}
+
+/// An initialised repo on `main` holding `a.txt` with `text`.
+priv fn deliver_t_repo(base: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo: str = "${base}/repo"
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = deliver_t_git(repo, ["init", "-q", "-b", "main"])?
+    std.sys.write_text("${repo}/a.txt", text)?
+    let _ = deliver_t_git(repo, ["add", "-A"])?
+    let _ = deliver_t_git(repo, ["commit", "-q", "-m", "base"])?
+    repo
+}
+
+/// A bare repo behind `origin`, with `main` already pushed.
+priv fn deliver_t_origin(base: str, repo: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let bare: str = "${base}/origin.git"
+    std.sys.Fs.make_dir_all(bare)?
+    let _ = deliver_t_git(bare, ["init", "-q", "--bare"])?
+    let _ = deliver_t_git(repo, ["remote", "add", "origin", bare.clone()])?
+    let _ = deliver_t_git(repo, ["push", "-q", "origin", "main"])?
+    bare
+}
+
+/// A worktree on `bring/TASK` from `main`, holding one commit that rewrites `a.txt`.
+priv fn deliver_t_tree(repo: str, base: str, task: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let tree: str = "${base}/tree-$task"
+    let _ = deliver_t_git(repo, ["worktree", "add", "-q", "-b", "bring/$task", tree.clone(), "main"])?
+    std.sys.write_text("${tree}/a.txt", text)?
+    let _ = deliver_t_git(tree.clone(), ["add", "-A"])?
+    let _ = deliver_t_git(tree.clone(), ["commit", "-q", "-m", "work"])?
+    tree
+}
+
+priv fn deliver_t_project(repo: str, mode: bringcore.Mode) -> bringcore.Project {
+    bringcore.Project { name: "demo", path: repo.clone(), mode }
+}
+
+priv fn deliver_t_task(task: str) -> bringcore.Task {
+    bringcore.Task { id: task.clone(), chat: "c1", project: "demo", title: "Add thing", brief: "Do the thing.", check: "true" }
+}
+
+test "deliver_propose_local_starts_nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-local")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let link: str = propose(deliver_t_project(repo, .Local), deliver_t_task("c1"), tree)?
+        assert link == ""
+        let absent: bool = try {
+            let _ = deliver_t_git(bare, ["rev-parse", "--verify", "bring/c1"])?
+            false
+        } catch {
+            std.sys.Nonzero { .. } => true
+            std.sys.IoError { .. } => true
+        }
+        assert absent
+    }
+}
+
+test "deliver_propose_pr_pushes_and_returns_link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-propose")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let link: str = propose(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree.clone())?
+        assert link == "https://gh.test/o/r/pull/7"
+        assert deliver_t_git(bare, ["rev-parse", "--verify", "bring/c1"])?.stdout.trim() == deliver_t_git(tree, ["rev-parse", "HEAD"])?.stdout.trim()
+    }
+}
+
+test "deliver_propose_pr_refuses_a_failed_push" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-pushfail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let _ = deliver_t_git(repo, ["remote", "add", "origin", "${base}/missing.git"])?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let why: str = try {
+            let _ = propose(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+            ""
+        } catch {
+            bringcore.Refused { why } => why
+        }
+        assert why.contains("push")
+    }
+}
+
+test "deliver_propose_pr_refuses_a_failed_gh_create" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(1u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-ghfail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let _ = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let why: str = try {
+            let _ = propose(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+            ""
+        } catch {
+            bringcore.Refused { why } => why
+        }
+        assert why.contains("boom")
+    }
+}
+
+test "deliver_propose_pr_skips_with_no_remote" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-noremote")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let link: str = propose(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+        assert link == ""
+    }
+}
+
+test "deliver_local_lands_pushes_and_drops_the_worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-localok")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let line: str = deliver(deliver_t_project(repo, .Local), deliver_t_task("c1"), tree.clone())?
+        assert line.contains("merged")
+        assert line.contains("pushed")
+        assert line.contains("worktree removed")
+        assert !(std.sys.Fs.exists(tree)?)
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "two\n"
+        assert deliver_t_git(bare, ["rev-parse", "main"])?.stdout.trim() == deliver_t_git(repo, ["rev-parse", "main"])?.stdout.trim()
+    }
+}
+
+test "deliver_local_without_remote_skips_push" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-localnoremote")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let line: str = deliver(deliver_t_project(repo, .Local), deliver_t_task("c1"), tree.clone())?
+        assert line.contains("merged")
+        assert !line.contains("pushed")
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "two\n"
+        assert !(std.sys.Fs.exists(tree)?)
+    }
+}
+
+test "deliver_local_refuses_a_conflict_and_leaves_main_alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-conflict")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let tree: str = deliver_t_tree(repo, base, "c1", "branch\n")?
+        std.sys.write_text("${repo}/a.txt", "main\n")?
+        let _ = deliver_t_git(repo, ["add", "-A"])?
+        let _ = deliver_t_git(repo, ["commit", "-q", "-m", "main"])?
+        let before: str = deliver_t_git(repo, ["rev-parse", "main"])?.stdout.trim()
+        let why: str = try {
+            let _ = deliver(deliver_t_project(repo, .Local), deliver_t_task("c1"), tree)?
+            ""
+        } catch {
+            bringcore.Refused { why } => why
+        }
+        assert why.contains("a.txt")
+        assert deliver_t_git(repo, ["rev-parse", "main"])?.stdout.trim() == before
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "main\n"
+    }
+}
+
+test "deliver_pr_merges_when_checks_pass" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-pr")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let line: str = deliver(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+        assert line.contains("merged")
+        assert deliver_t_git(bare, ["rev-parse", "--verify", "bring/c1"])?.stdout.trim().len == 40u64
+    }
+}
+
+test "deliver_pr_proceeds_when_no_checks_are_reported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(2u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-nochecks")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let _ = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let line: str = deliver(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+        assert line.contains("merged")
+    }
+}
+
+test "deliver_pr_refuses_a_failing_check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(3u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-checkfail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let _ = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let why: str = try {
+            let _ = deliver(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+            ""
+        } catch {
+            bringcore.Refused { why } => why
+        }
+        assert why.contains("checks")
+    }
+}
+
+test "deliver_pr_refuses_a_protected_merge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(4u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-mergefail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let _ = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        let why: str = try {
+            let _ = deliver(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+            ""
+        } catch {
+            bringcore.Refused { why } => why
+        }
+        assert why.contains("protected")
+    }
+}

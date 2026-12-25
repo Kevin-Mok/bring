@@ -2,8 +2,151 @@
 /// The card `deliver` in plans/bring.md holds the full contract.
 namespace bring
 
+/// One `git` call with the same guards `bringcore.tree` uses: no identity prompts, no signing,
+/// and no hook found in the shared `.git` runs outside the sandbox.
+priv fn deliver_git_command(dir: str, args: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=bring")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=bring@localhost")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd
+}
+
+/// True when the child exited zero.
+priv fn deliver_ok(output: std.sys.Output) -> bool {
+    output.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+/// A one-line reason from the child's stderr, else its stdout, else `what`.
+priv fn deliver_reason(output: std.sys.Output, what: str) -> str {
+    let err: str = output.stderr.trim()
+    if !err.is_empty() { return "$what: $err" }
+    let out: str = output.stdout.trim()
+    if out.is_empty() { what.clone() } else { "$what: $out" }
+}
+
+/// A git call that must succeed to continue.
+priv fn deliver_git_ok(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { bringcore.Refused } {
+    let cmd: std.sys.Command = deliver_git_command(dir, args)
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail bringcore.Refused { why: "cannot run git in $dir" }
+    }
+    if !deliver_ok(output) { fail bringcore.Refused { why: deliver_reason(output, "git failed") } }
+    output
+}
+
+/// The remote to push to: `origin` when it exists, else the first one. `None` for no remote.
+priv fn deliver_remote(repo: str) -> std.Option<str> needs { std.sys.Process } fails { bringcore.Refused } {
+    let listing: str = deliver_git_ok(repo, ["remote"])?.stdout
+    let names: Vec<str> = listing.lines()
+    if names.is_empty() { return .None }
+    for i in 0..names.len() {
+        if names[i] == "origin" { return .Some("origin") }
+    }
+    .Some(names[0].clone())
+}
+
+/// Pushes `refspec` to `remote`; a refused push carries the child's own reason.
+priv fn deliver_push(repo: str, remote: str, refspec: str) needs { std.sys.Process } fails { bringcore.Refused } {
+    let cmd: std.sys.Command = deliver_git_command(repo, ["push", remote.clone(), refspec.clone()])
+    let output: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail bringcore.Refused { why: "cannot run git in $repo" }
+    }
+    if !deliver_ok(output) { fail bringcore.Refused { why: deliver_reason(output, "push failed") } }
+}
+
+/// One `gh` call inside `repo`.
+priv fn deliver_gh(repo: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { bringcore.Refused } {
+    let cmd: std.sys.Command = std.sys.command("gh")
+    std.sys.in_dir(mut cmd, repo)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail bringcore.Refused { why: "cannot run gh" }
+    }
+}
+
+/// The branch a task's work lives on.
+priv fn deliver_branch(t: bringcore.Task) -> str {
+    "bring/${t.id}"
+}
+
+/// The last http(s) line `gh` printed, or an empty string.
+priv fn deliver_link(raw: str) -> str {
+    let link: str = ""
+    for line in raw.lines() {
+        let s: str = line.trim()
+        if s.starts_with("http") { link = s.clone() }
+    }
+    link
+}
+
+/// A repo with CI says so when it has no checks; that is not a failing check.
+priv fn deliver_no_checks(output: std.sys.Output) -> bool {
+    output.stdout.contains("no checks reported") || output.stderr.contains("no checks reported")
+}
+
 /// Called when a task becomes ready. Returns the pull request link, or an empty string for `Local`.
-pub fn propose(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } { "" }
+pub fn propose(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } {
+    if p.mode is bringcore.Mode.Local { return "" }
+    let remote: std.Option<str> = deliver_remote(p.path)?
+    let branch: str = deliver_branch(t)
+    if remote is .Some(name) {
+        deliver_push(p.path, name, branch)?
+    } else {
+        // No remote means no pull request can exist; leave the task ready without one.
+        return ""
+    }
+    let args: Vec<str> = ["pr", "create", "--head", branch.clone(), "--base", "main", "--title", t.title.clone(), "--body", t.brief.clone()]
+    let output: std.sys.Output = deliver_gh(p.path, args)?
+    if !deliver_ok(output) { fail bringcore.Refused { why: deliver_reason(output, "pull request failed") } }
+    deliver_link(output.stdout)
+}
 
 /// Called when the owner approves. Returns one line saying what happened.
-pub fn deliver(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } { "" }
+pub fn deliver(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } {
+    if p.mode is bringcore.Mode.Local { return deliver_local(p, t, tree)? }
+    deliver_pr(p, t)?
+}
+
+priv fn deliver_local(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } {
+    bringcore.land(p.path, t.id)?
+    let line: str = "merged bring/${t.id} into main"
+    let remote: std.Option<str> = deliver_remote(p.path)?
+    if remote is .Some(name) {
+        deliver_push(p.path, name, "main")?
+        line.push(" and pushed")
+    }
+    if bringcore.drop_if_landed(p.path, tree)? {
+        line.push("; worktree removed")
+    } else {
+        line.push("; worktree kept")
+    }
+    line
+}
+
+priv fn deliver_pr(p: bringcore.Project, t: bringcore.Task) -> str needs { std.sys.Process } fails { bringcore.Refused } {
+    let branch: str = deliver_branch(t)
+    let remote: std.Option<str> = deliver_remote(p.path)?
+    let .Some(name) = remote else { fail bringcore.Refused { why: "no remote to push $branch to" } }
+    deliver_push(p.path, name, branch)?
+    let checks: std.sys.Output = deliver_gh(p.path, ["pr", "checks", branch.clone()])?
+    if !deliver_ok(checks) && !deliver_no_checks(checks) {
+        fail bringcore.Refused { why: deliver_reason(checks, "checks failed") }
+    }
+    let merged: std.sys.Output = deliver_gh(p.path, ["pr", "merge", branch.clone(), "--merge"])?
+    if !deliver_ok(merged) { fail bringcore.Refused { why: deliver_reason(merged, "merge failed") } }
+    "merged pull request for $branch"
+}
