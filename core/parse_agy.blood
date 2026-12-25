@@ -2,4 +2,11 @@
 /// The card `parse-agy` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn agy_line(s: str) -> Vec<Out> { [] }
+/// One line of `agy`. It prints plain text rather than JSON, so every non-blank line is
+/// `Text`, as printed. A blank line gives an empty list. It never fails.
+pub fn agy_line(s: str) -> Vec<Out> {
+    if s.trim().is_empty() { return [] }
+    let outs: Vec<Out> = []
+    outs.push(Out.Text(s.clone()))
+    outs
+}

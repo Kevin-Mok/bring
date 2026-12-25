@@ -1,0 +1,59 @@
+/// Tests for `core/parse_agy.blood`: one line of `agy` output, which is plain text.
+namespace bringcore
+
+/// The recorded fixture lines, one per output line.
+priv fn agy_fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text("tests/fixtures/$name")?
+    text.lines()
+}
+
+test "the recorded run prints its line as text" {
+    provide { std.sys.SystemFs } {
+        let lines: Vec<str> = agy_fixture("agy.jsonl")?
+        assert lines.len() == 1
+        assert agy_line(lines[0]) == [Out.Text("hello fixture")]
+    }
+}
+
+test "the recorded failed run prints the error as text" {
+    provide { std.sys.SystemFs } {
+        let lines: Vec<str> = agy_fixture("agy_fail.jsonl")?
+        assert lines.len() == 1
+        let outs: Vec<Out> = agy_line(lines[0])
+        assert outs.len() == 1
+        if outs[0] is .Text(why) {
+            assert why.contains("no-such")
+            assert why.contains("agy models")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "blank and whitespace-only lines give nothing" {
+    assert agy_line("") == []
+    assert agy_line(" ") == []
+    assert agy_line("   ") == []
+    assert agy_line("\t") == []
+}
+
+test "text is kept as printed, never parsed as JSON" {
+    assert agy_line("{\"type\":\"text\",\"text\":\"hi\"}") == [Out.Text("{\"type\":\"text\",\"text\":\"hi\"}")]
+    assert agy_line("[1, 2]") == [Out.Text("[1, 2]")]
+    assert agy_line("not json") == [Out.Text("not json")]
+}
+
+test "a leading dash and quotes survive" {
+    assert agy_line("-hello") == [Out.Text("-hello")]
+    assert agy_line("say \"hi\"") == [Out.Text("say \"hi\"")]
+}
+
+test "a line never becomes a tool, a session, usage, done or failed" {
+    let outs: Vec<Out> = agy_line("hello fixture")
+    assert outs.len() == 1
+    if outs[0] is .Text(t) {
+        assert t == "hello fixture"
+    } else {
+        assert false
+    }
+}
