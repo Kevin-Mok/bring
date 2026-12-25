@@ -224,7 +224,7 @@ test "five workers on other lanes stop new launches" {
     assert acts.len() == 0
 }
 
-test "an unknown lane is never picked" {
+test "autopilot never launches on an unknown lane" {
     let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .Unknown)]
     let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
     let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)

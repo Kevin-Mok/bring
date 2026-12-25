@@ -1,79 +1,10 @@
 /// Decides what to launch next.
 /// The card `autopilot-step` in plans/bring.md holds the full contract.
-///
-/// Lane slots and limits are the table in the plan. `core/pick.blood` owns the
-/// same table for chats; it is still a stub, so this file counts slots itself
-/// and must be pointed at `pick` once that card lands.
 namespace bringcore
 
 /// 45 minutes per task, 30 minutes between requests for more work.
 const AUTOPILOT_TIME_OUT_MS: i64 = 2_700_000i64
 const AUTOPILOT_ASK_MS: i64 = 1_800_000i64
-const AUTOPILOT_QUOTA_STALE_MS: i64 = 600_000i64
-const AUTOPILOT_MAX_LOAD: f64 = 12.0
-const AUTOPILOT_MAX_WORKERS: u64 = 5
-
-/// What the lanes are in tie order. `Agy` is left out: it has no slots.
-priv fn autopilot_lanes() -> Vec<Lane> {
-    let lanes: Vec<Lane> = [Lane.Od, Lane.Codex, Lane.Zai, Lane.Free, Lane.Claude, Lane.Go]
-    lanes
-}
-
-priv fn autopilot_lane_slots(lane: Lane) -> u64 {
-    match lane {
-        .Od => 10
-        .Codex => 2
-        .Zai => 1
-        .Free => 2
-        .Claude => 1
-        .Agy => 0
-        .Go => 1
-    }
-}
-
-/// `UseNow` is asked for most, then `Surplus`, then `OnPace`; the other two are
-/// never used.
-priv fn autopilot_lane_rank(status: Status) -> u64 {
-    match status {
-        .UseNow => 0
-        .Surplus => 1
-        .OnPace => 2
-        .Throttle => 3
-        .Unknown => 4
-    }
-}
-
-priv fn autopilot_status_ok(status: Status) -> bool {
-    status == .UseNow || status == .Surplus || status == .OnPace
-}
-
-priv fn autopilot_lane_status(q: Vec<LaneQuota>, lane: Lane) -> Option<Status> {
-    for x in q {
-        if x.lane == lane { return .Some(x.status) }
-    }
-    .None
-}
-
-priv fn autopilot_lane_model(q: Vec<LaneQuota>, lane: Lane, fallback: str) -> str {
-    for x in q {
-        if x.lane == lane && !x.model.is_empty() { return x.model.clone() }
-    }
-    fallback.clone()
-}
-
-/// The brain for one lane. Models are the plan's lane table, overridden by the
-/// model quotarev reports when it names one.
-priv fn autopilot_brain(q: Vec<LaneQuota>, lane: Lane) -> Brain {
-    match lane {
-        .Claude => Brain { lane: .Claude, model: "sonnet", effort: "low" }
-        .Zai => Brain { lane: .Zai, model: "zai-coding-plan/glm-5.4", effort: "low" }
-        .Agy => Brain { lane: .Agy, model: "gemini-helium-low", effort: "" }
-        .Od => Brain { lane: .Od, model: autopilot_lane_model(q, .Od, "opendesign/deepseek-v4.1-flash-eco"), effort: "" }
-        .Codex => Brain { lane: .Codex, model: autopilot_lane_model(q, .Codex, "gpt-5"), effort: "" }
-        .Free => Brain { lane: .Free, model: autopilot_lane_model(q, .Free, "opencode/deepseek-v4.1-flash-free"), effort: "" }
-        .Go => Brain { lane: .Go, model: autopilot_lane_model(q, .Go, "opencode-go/deepseek-v4.1-flash"), effort: "" }
-    }
-}
 
 /// Tasks that are out with an agent. A chat's busy lane is the daemon's to add.
 priv fn autopilot_running(s: State) -> Vec<Lane> {
@@ -87,86 +18,6 @@ priv fn autopilot_running(s: State) -> Vec<Lane> {
         }
     }
     out
-}
-
-priv fn autopilot_count_lanes(lanes: Vec<Lane>, lane: Lane) -> u64 {
-    let n = 0
-    for l in lanes {
-        if l == lane { n += 1 }
-    }
-    n
-}
-
-priv fn autopilot_any_non_od(lanes: Vec<Lane>) -> bool {
-    for l in lanes {
-        if l != Lane.Od { return true }
-    }
-    false
-}
-
-/// Free slots on one lane: its table slots, minus running work, planned launches
-/// in this step and, for `Od`, eco workers in other sessions. A lane with no
-/// usable status has none.
-priv fn autopilot_lane_room(lane: Lane, q: Vec<LaneQuota>, running: Vec<Lane>, planned: Vec<Lane>, outside_od: u64) -> u64 {
-    let status = autopilot_lane_status(q, lane)
-    let .Some(st) = status else { return 0 }
-    if !autopilot_status_ok(st) { return 0 }
-    let used = autopilot_count_lanes(running, lane) + autopilot_count_lanes(planned, lane)
-    let slots = autopilot_lane_slots(lane)
-    let taken = if lane == Lane.Od { used + outside_od } else { used }
-    if taken >= slots { return 0 }
-    slots - taken
-}
-
-/// How many tasks can start now. Load, stale quota and the five-worker limit
-/// when any lane is not `Od` all close the door.
-priv fn autopilot_free_slots(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> u64 {
-    if load1 > AUTOPILOT_MAX_LOAD { return 0 }
-    if quota_age_ms > AUTOPILOT_QUOTA_STALE_MS { return 0 }
-    let total = running.len()
-    let any_non_od = autopilot_any_non_od(running)
-    if total >= AUTOPILOT_MAX_WORKERS && any_non_od { return 0 }
-    let planned: Vec<Lane> = []
-    let free = 0
-    for lane in autopilot_lanes() {
-        if total >= AUTOPILOT_MAX_WORKERS && lane != Lane.Od { continue }
-        free += autopilot_lane_room(lane, q, running, planned, outside_od)
-    }
-    if any_non_od && free > AUTOPILOT_MAX_WORKERS - total { return AUTOPILOT_MAX_WORKERS - total }
-    free
-}
-
-/// The lane that should take the next task: the best status first, then tie
-/// order, and `Go` only when no other lane has room.
-priv fn autopilot_pick(q: Vec<LaneQuota>, running: Vec<Lane>, planned: Vec<Lane>, outside_od: u64) -> Option<Brain> {
-    let total = running.len() + planned.len()
-    let any_non_od = autopilot_any_non_od(running) || autopilot_any_non_od(planned)
-    if total >= AUTOPILOT_MAX_WORKERS && any_non_od { return .None }
-    let best: Option<Brain> = .None
-    let best_go = 2u64
-    let best_rank = 9u64
-    let best_pos = 9u64
-    let found = false
-    let lanes = autopilot_lanes()
-    for i in 0..lanes.len() {
-        let lane = lanes[i]
-        if total >= AUTOPILOT_MAX_WORKERS && lane != Lane.Od { continue }
-        let status = autopilot_lane_status(q, lane)
-        let .Some(st) = status else { continue }
-        if !autopilot_status_ok(st) { continue }
-        if autopilot_lane_room(lane, q, running, planned, outside_od) == 0 { continue }
-        let go = if lane == Lane.Go { 1u64 } else { 0u64 }
-        let rank = autopilot_lane_rank(st)
-        let better = !found || go < best_go || (go == best_go && (rank < best_rank || (rank == best_rank && i < best_pos)))
-        if better {
-            best = .Some(autopilot_brain(q, lane))
-            best_go = go
-            best_rank = rank
-            best_pos = i
-            found = true
-        }
-    }
-    best
 }
 
 priv fn autopilot_project_count(s: State, project: str, planned: Vec<str>) -> u64 {
@@ -201,9 +52,8 @@ pub fn next(s: State, q: Vec<LaneQuota>, outside_od: u64, load1: f64, quota_age_
     }
     if s.paused { return acts }
     let running = autopilot_running(s)
-    let free = autopilot_free_slots(q, running, outside_od, load1, quota_age_ms)
+    let free = free_slots(q, running, outside_od, load1, quota_age_ms)
     if free == 0 { return acts }
-    let planned_lanes: Vec<Lane> = []
     let planned_projects: Vec<str> = []
     let left = free
     for i in 0..s.tasks.len() {
@@ -211,11 +61,11 @@ pub fn next(s: State, q: Vec<LaneQuota>, outside_od: u64, load1: f64, quota_age_
         if s.tasks[i].state != .Queued { continue }
         let project = s.tasks[i].project.clone()
         if autopilot_project_count(s, project, planned_projects) >= 2 { continue }
-        let brain = autopilot_pick(q, running, planned_lanes, outside_od)
+        let brain = pick(q, running, outside_od, load1, quota_age_ms)
         let .Some(b) = brain else { break }
         let lane = b.lane
         acts.push(Act.Launch { task: s.tasks[i].id.clone(), brain: b })
-        planned_lanes.push(lane)
+        running.push(lane)
         planned_projects.push(project)
         left -= 1
     }
