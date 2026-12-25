@@ -42,13 +42,17 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   Commit as `fix(daemon): finish asynchronous turns and task checks`.
   Done: 9539fd2, PASS 30 of 18 after Claude's three dirty files were kept.
   Both sessions reproduced `6 definition(s) refused` at `597e414` first.
-- [ ] **tui-join** in the daemon checkout. Commits `597e414` and `eb3df8d`
+- [x] **tui-join** in the daemon checkout. Commits `597e414` and `eb3df8d`
   have the same stable patch ID. Keep the first and leave the other branch alone.
   Run `scripts/check app/bring/ui.blood 12` and test main routing. In
   `app/bring/main.blood` and its tests cover BRING_PORT for server and clients,
   default 7410, isolated 7419, and invalid values refused before binding.
   Keep loopback only. Commit as `fix(cli): use the same port for clients and server`.
   Review the combined branch including its existing core changes before integration.
+  Done: `2be3239` plus `5ab99f5`. `ui.blood` PASS 24, `main.blood` PASS 7,
+  `daemon.blood` PASS 30, `blood lint` 0 warnings, `blood test` 369 passed.
+  Work stayed in the daemon checkout as written, so the duplicate `eb3df8d`
+  branch stays alone.
 - [ ] **phone-page** at `984f0e8`. Review only the six web files in the card.
   Require `node --test web/page_test.mjs` with at least 14 passes. Check at 412
   and 1200 px using Chrome and fake data. Verify token removal from the URL,
@@ -112,3 +116,16 @@ from the wrong directory. All execution checks above await fresh results.
   level is tolerated by `scripts/check`), mostly `sleep_in_test` in this card's
   own tests and `unused_closure_param` plus `empty_catch_swallow` in Claude's
   `serve.blood`. Held open for the lint gate before daily use.
+- tui-join and the lint gate, 2026-12-24, same worker session. Lint first,
+  separately: `blood lint core app/bring app/gui` was exit 1 with 12 warnings;
+  `2be3239` makes the load reading an `Option` instead of an empty fallback,
+  underscores the unused closures, drops two last-use clones, and replaces
+  guessed sleeps with bounded 10 s waits on the real observable (prompt file,
+  check marker, pidfile). Orchestrator review: every assertion and time bound
+  kept, including the 4 s to 9 s SIGKILL window, and `sleep 30` only gained
+  a `touch` marker. Then `5ab99f5`: `MainPorts { port, base }` resolved once
+  before `read_token` and any route, so `serve(ports.port)` and every client
+  use one value, default 7410, `BRING_PORT=7419` isolated, and `""`, `0`,
+  `70000`, `7410x`, `-1`, `port` all refused naming BRING_PORT; base is the
+  loopback literal only. Fresh orchestrator rerun on the rebased main: lint 0,
+  `blood test` 369 passed 0 failed, ui 24, main 7, daemon 30.
