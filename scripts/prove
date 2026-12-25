@@ -113,6 +113,18 @@ mkdir -p "$home" || die "cannot make $home"
 chmod 700 "$home"
 mkdir -p "$tmp/bin" "$home/.config/bring" || die "cannot make the throwaway folders"
 
+# The launch line binds a harness's own state read-only over the sandbox, and a worker turn needs
+# the login files it names. The fake agents never read them, but bwrap refuses a bind whose
+# source path is missing, so the throwaway HOME gets the same shape a real one has.
+mkdir -p "$home/.claude" "$home/.codex" "$home/.local/share/opencode" "$home/.config/opencode" \
+  || die "cannot make the fake harness folders"
+printf '{}\n' >"$home/.local/share/opencode/auth.json" || die "cannot write the fake opencode login"
+printf '{}\n' >"$home/.config/opencode/opencode.json" || die "cannot write the fake opencode config"
+printf '{"tokens":{"refresh_token":"prove"}}\n' >"$home/.codex/auth.json" \
+  || die "cannot write the fake Codex login"
+printf '{"claudeAiOauth":{"expiresAt":9999999999999,"refreshToken":"prove"}}\n' \
+  >"$home/.claude/.credentials.json" || die "cannot write the fake Claude login"
+
 # Fake agents print one recorded turn and then wait, so a task that reaches Running stays
 # Running long enough for the kill. bwrap's --die-with-parent takes them down with the daemon.
 fake_agent() {
@@ -298,7 +310,11 @@ api_get() {
 # 3. kill -9 during a task, restart: the chat survives, the task is queued, the worktree is kept.
 proj_ok=1
 mkdir -p "$tmp/proj" || proj_ok=0
-git init -q "$tmp/proj" || proj_ok=0
+# The daemon reads main with `git rev-parse main` and `git rev-list --count main..HEAD`, so the
+# project needs a real main with a commit, not the unborn master a bare `git init` leaves.
+git init -q -b main "$tmp/proj" || proj_ok=0
+git -C "$tmp/proj" -c user.name=prove -c user.email=prove@localhost \
+  commit -q --allow-empty -m base || proj_ok=0
 proj_body=$(jq -nc --arg p "$tmp/proj" '{name:"prove",path:$p,mode:"Local",merge:"Ask",autopilot:false}')
 api_post "$owner" /v1/project "$proj_body" >/dev/null
 proj_code=$(cat "$tmp/api.code")

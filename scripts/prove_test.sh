@@ -26,6 +26,7 @@ import os
 import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -118,6 +119,44 @@ def fold(event):
             tasks[task]["state"] = "Queued"
 
 
+def note_project(data):
+    """Record the Git shape scripts/prove made, for prove_test.sh to check."""
+    dest = os.environ.get("FAKE_PROJECT_OBS", "")
+    if not dest:
+        return
+    path = data.get("path", "")
+    checks = []
+    for args in (["symbolic-ref", "--short", "HEAD"],
+                 ["rev-parse", "--verify", "main"],
+                 ["rev-list", "--count", "main..HEAD"]):
+        done = subprocess.run(["git", "-C", path] + args,
+                              capture_output=True, text=True)
+        checks.append("%s rc=%d out=%s" % (" ".join(args), done.returncode,
+                                           done.stdout.strip()))
+    with open(dest, "a") as f:
+        f.write("%s %s\n" % (path, " | ".join(checks)))
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def note_setup():
+    """Record the harness state scripts/prove put in the throwaway HOME."""
+    dest = os.environ.get("FAKE_PROJECT_OBS", "")
+    if not dest:
+        return
+    paths = [
+        ("claude", os.path.join(HOME, ".claude/.credentials.json")),
+        ("codex", os.path.join(HOME, ".codex/auth.json")),
+        ("opencode-auth", os.path.join(HOME, ".local/share/opencode/auth.json")),
+        ("opencode-config", os.path.join(HOME, ".config/opencode/opencode.json")),
+    ]
+    with open(dest, "a") as f:
+        for name, path in paths:
+            f.write("harness %s exists=%d\n" % (name, 1 if os.path.exists(path) else 0))
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def write_state():
     snapshot = {
         "state": {"seq": seq, "paused": False, "notes": [], "chats": list(chats.values()),
@@ -167,6 +206,7 @@ def start_task(tid):
 load()
 requeue()
 write_state()
+note_setup()
 
 if MODE == "fat":
     BALLAST = bytearray(80 * 1024 * 1024)
@@ -271,6 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Timer(0.4, start_task, args=(tid,)).start()
                 return self.reply(200, {"id": tid})
             if path == "/v1/project":
+                note_project(data)
                 projects.append(data)
                 return self.reply(200, {"id": ""})
             if path == "/v1/approve":
@@ -334,9 +375,11 @@ run() {
   shift
   : >"$out"
   : >"$err"
+  : >"$tmp/project.obs"
   env TMPDIR="$tmp/tmpdir" \
     BRING_BIN="$tmp/bin/bring" FAKE_DAEMON="$tmp/fake.py" \
     FAKE_PROVE="$mode" FAKE_SLOW_STATUS="$slow" \
+    FAKE_PROJECT_OBS="$tmp/project.obs" \
     "$dir/prove" --port "$port" --idle-seconds 3 "$@" >"$out" 2>"$err"
   rc=$?
 }
@@ -412,6 +455,16 @@ else
   expect "loopback row skips without an address" "SKIP loopback" "$out"
 fi
 expect "summary counts the row lines" "7 PASS, 0 FAIL, 0 SKIP" "$out"
+# The daemon read main with `git rev-parse main` and `git rev-list --count main..HEAD`, so the
+# proof's project must carry a real main and a commit, not a bare `git init`'s unborn master.
+expect "the proof project is on main" "symbolic-ref --short HEAD rc=0 out=main" "$tmp/project.obs"
+expect "the proof project has a main commit" "rev-parse --verify main rc=0 out=" "$tmp/project.obs"
+expect "the proof project's main..HEAD counts" "rev-list --count main..HEAD rc=0 out=0" "$tmp/project.obs"
+# A worker turn binds these login files read-only; a missing source makes bwrap fail the task.
+expect "the proof HOME has a fake Claude login" "harness claude exists=1" "$tmp/project.obs"
+expect "the proof HOME has a fake Codex login" "harness codex exists=1" "$tmp/project.obs"
+expect "the proof HOME has a fake opencode login" "harness opencode-auth exists=1" "$tmp/project.obs"
+expect "the proof HOME has a fake opencode config" "harness opencode-config exists=1" "$tmp/project.obs"
 no_leftovers "after a clean run"
 
 # 3. Each broken fake fails exactly the row that watches it.
