@@ -77,3 +77,18 @@ test "append adds to an existing log without rewriting it" {
         assert back[0] == first
     }
 }
+
+test "an event appended after a cut-off line survives" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        append("/state", log_event(1u64, "first"))?
+        let fd: std.os.Fd = std.sys.Fs.open("/state/events.jsonl", std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Ends inside a two-byte character.
+        let cut: Vec<u8> = [123u8, 34u8, 195u8]
+        std.sys.Fs.write_all(fd, cut)?
+        assert load("/state")?.len() == 1u64
+        append("/state", log_event(2u64, "second"))?
+        assert load("/state")?.len() == 2u64
+    }
+}
