@@ -63,7 +63,7 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   keyboard focus, approval sheet and long history. Require
   `scripts/check app/gui/parts.blood 12`. Commit as `feat(gui): add shared parts`.
   Done: `7f9f8f1`, PASS 20 of 12, lint 0 warnings, 18 tests became 20.
-- [ ] **live-proof** at `249bb76`, with main merged at `4375bc3`. The worker is done;
+- [x] **live-proof** at `249bb76`, with main merged at `4375bc3`. The worker is done;
   only review and integration remain. Merge current main, read the diff, and require
   `scripts/prove_test.sh` to exit 0 with at least 62 passed. Ensure cleanup stops only
   processes started by the harness.
@@ -173,3 +173,20 @@ from the wrong directory. All execution checks above await fresh results.
   still caps drawn nodes under 400. On main after the merge: `PASS
   app/gui/parts.blood 20 tests`, `blood test core app/bring app/gui` 389
   passed and 0 failed.
+- live-proof, 2026-12-25. Worker done at `249bb76`; orchestrator merged current
+  main (c73f934) into the branch as `c45d108` and fast-forwarded main to it.
+  The card's whole diff is two new executable files, `scripts/prove` (431
+  lines) and `scripts/prove_test.sh` (566 lines); no product file changed
+  (`git diff main..HEAD -- app core web` was empty), so nothing was removed or
+  weakened. Review: `prove` runs seven rows against a throwaway `HOME`, a fake
+  `PATH` and a fake `quotarev`; cleanup kills only the `daemon_pid` and
+  `second_pid` it started and relies on `bwrap --die-with-parent` for its fake
+  agents, and test 7 starts a decoy daemon on another port and proves it
+  survives. `prove_test.sh` proves each row can pass and fail, Ctrl+C exits 130
+  with the port free, a missing binary or python3 skips every row, and no
+  throwaway HOME is left behind. Orchestrator rerun on the merged branch:
+  `scripts/prove_test.sh` exit 0, `62 passed, 0 failed` (minimum 62).
+  Integrated rerun on main: same script exit 0, 62 passed. Open gap: the
+  kill-restart row adds a project in a fresh `git init` repo with no commit and
+  a task with `check: "true"`, so the real daemon's worktree add may refuse;
+  `scripts/prove` on the release binary in integrated-gate must settle it.
