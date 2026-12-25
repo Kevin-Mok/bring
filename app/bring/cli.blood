@@ -5,7 +5,7 @@
 /// `(exit code, standard output, standard error)`: `0` done, `1` failed, `2` bad usage, `3`
 /// daemon not running. Every daemon call goes through `call_daemon`, the same seam the terminal
 /// app uses, so one base URL and one token serve both. The shared verbs take the agent token;
-/// `chat archive`, `brain`, `approve` and `pause` need the owner token, so the terminal app
+/// `chat archive`, `brain`, `approve`, `pause` and `project add|remove` need the owner token, so the terminal app
 /// chooses which token to pass.
 ///
 /// Plain output is one line per record, and `--json` echoes the daemon's body unchanged.
@@ -188,7 +188,7 @@ priv fn cli_help() -> str {
     out.push("  bring status [--json]     state, lanes and counts\n")
     out.push("  bring chat new [--project P] [TEXT]\n")
     out.push("  bring chat list [--json]\n")
-    out.push("  bring chat title CHAT TITLE   owner\n")
+    out.push("  bring chat title CHAT TITLE\n")
     out.push("  bring chat archive CHAT [--restore]   owner\n")
     out.push("  bring say CHAT TEXT [--wait]\n")
     out.push("  bring note TEXT\n")
@@ -197,8 +197,8 @@ priv fn cli_help() -> str {
     out.push("  bring approve TASK        owner\n")
     out.push("  bring brain CHAT LANE     owner; one of od codex zai free claude agy go\n")
     out.push("  bring pause | bring resume   owner\n")
-    out.push("  bring project add NAME PATH [--mode local|pr] [--merge ask|auto] [--autopilot true|false]\n")
-    out.push("  bring project list [--json] | bring project remove NAME\n\n")
+    out.push("  bring project add NAME PATH [--mode local|pr] [--merge ask|auto] [--autopilot true|false]   owner\n")
+    out.push("  bring project list [--json] | bring project remove NAME   owner\n\n")
     out.push("Exit codes: 0 done, 1 failed, 2 bad usage, 3 daemon not running.\n")
     out
 }
@@ -213,15 +213,12 @@ priv fn cli_has(args: Vec<str>, from: u64, name: str) -> bool {
     false
 }
 
-/// The value after `name`, or nothing when the flag is absent, has no value, or is followed by
-/// another flag.
+/// The value after `name`, or nothing when the flag is absent or last.
 priv fn cli_flag(args: Vec<str>, from: u64, name: str) -> Option<str> {
     let i = from
     while i + 1u64 < args.len() {
         if args[i] == name {
-            let v = args[i + 1u64]
-            if std.text.starts_with(v, "--") { return .None }
-            return .Some(v.clone())
+            return .Some(args[i + 1u64].clone())
         }
         i += 1u64
     }
@@ -284,8 +281,19 @@ priv fn cli_pad(s: str, w: u64) -> str {
     out
 }
 
-/// The first `w` bytes of `s`, on a character boundary.
-priv fn cli_cut(s: str, w: u64) -> str {
+/// `s` without control characters, which could otherwise drive the terminal. Agents wrote it.
+priv fn cli_clean(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        let n: u32 = c
+        if n == 10u32 || n == 9u32 || (n >= 32u32 && !(n >= 127u32 && n < 160u32)) { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// The first `w` bytes of `s`, cleaned, on a character boundary.
+priv fn cli_cut(raw: str, w: u64) -> str {
+    let s = std.text.replace(cli_clean(raw), "\n", " ")
     if s.len() <= w { return s.clone() }
     let at = std.text.floor_char_boundary(s, w)
     s[0u64..at].clone()
@@ -505,7 +513,7 @@ priv fn cli_render_task(t: bringcore.Task) -> str {
         let flat = std.text.replace(t.brief, "\n", " ")
         out.push("brief    $flat\n")
     }
-    out
+    cli_clean(out)
 }
 
 /// The plain project list: name, path, mode, merge rule and whether autopilot runs.
@@ -692,10 +700,15 @@ priv fn cli_say(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, s
     let text = cli_join(words, 1u64)
     let json = cli_has(args, from, "--json")
     let wait = cli_has(args, from, "--wait")
+    // A busy chat finishes its current turn first, and that turn is not the answer.
+    let busy = false
     let since: u64 = if wait {
         let snap: Snapshot = match cli_snapshot(base, token) {
             .Ok(s) => s,
             .Err(e) => return e,
+        }
+        for i in 0..snap.state.chats.len() {
+            if snap.state.chats[i].id == chat { busy = snap.state.chats[i].busy }
         }
         snap.state.seq
     } else {
@@ -710,7 +723,7 @@ priv fn cli_say(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, s
         .Err(CallError.Down) => return cli_down(),
         .Err(CallError.Said { status, why }) => return cli_said(status, why),
     }
-    if wait { return cli_wait(base, token, chat, since) }
+    if wait { return cli_wait(base, token, chat, since, busy) }
     if json { return (0u8, reply, "") }
     (0u8, "", "")
 }
@@ -919,9 +932,10 @@ priv fn cli_project_remove(args: Vec<str>, from: u64, base: str, token: str) -> 
 }
 
 /// Polls events for this chat's turn. Prints the agent's text and stops when the turn ends.
-priv fn cli_wait(base: str, token: str, chat: str, since: u64) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
+priv fn cli_wait(base: str, token: str, chat: str, since: u64, busy: bool) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
     let out = std.text.with_capacity(512u64)
     let seq = since
+    let earlier = busy
     let deadline = std.sys.Clock.now() + CLI_WAIT_NS
     let polls = 0u64
     while polls < CLI_WAIT_POLLS {
@@ -945,14 +959,18 @@ priv fn cli_wait(base: str, token: str, chat: str, since: u64) -> (u8, str, str)
             let e = events[i]
             if e.seq > seq { seq = e.seq }
             if e.chat != chat { continue }
+            if earlier {
+                if e.kind == bringcore.Kind.TurnDone || e.kind == bringcore.Kind.TurnFailed { earlier = false }
+                continue
+            }
             match e.kind {
                 bringcore.Kind.AgentText => {
-                    out.push(e.text)
+                    out.push(cli_clean(e.text))
                     out.push("\n")
                 },
                 bringcore.Kind.TurnDone => done = true,
                 bringcore.Kind.TurnFailed => {
-                    return (1u8, out, "bring: the agent failed: ${e.text}\n")
+                    return (1u8, out, "bring: the agent failed: ${cli_clean(e.text)}\n")
                 },
                 _ => (),
             }

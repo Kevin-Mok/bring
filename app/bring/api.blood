@@ -22,6 +22,8 @@ priv const API_BRAIN: u32 = 10u32
 priv const API_APPROVE: u32 = 11u32
 priv const API_PAUSE: u32 = 12u32
 priv const API_READ: u32 = 13u32
+priv const API_PROJECT: u32 = 14u32
+priv const API_PROJECT_REMOVE: u32 = 15u32
 
 /// A new ID: `{"id":"..."}`.
 @derive(std.Json)
@@ -70,6 +72,10 @@ priv struct ApiBrain { chat: str, lane: bringcore.Lane }
 /// `POST /v1/pause {on}`.
 @derive(Copy, std.Json)
 priv struct ApiPause { on: bool }
+
+/// `POST /v1/project/remove {name}`. `POST /v1/project` takes a whole `bringcore.Project`.
+@derive(std.Json)
+priv struct ApiProjectName { name: str }
 
 /// Who holds the token: the owner may call everything, the agent only the shared calls.
 @derive(Copy, Eq, Show)
@@ -145,6 +151,8 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
         b.add(http.Method.Post, "/v1/brain", API_BRAIN)?
         b.add(http.Method.Post, "/v1/approve", API_APPROVE)?
         b.add(http.Method.Post, "/v1/pause", API_PAUSE)?
+        b.add(http.Method.Post, "/v1/project", API_PROJECT)?
+        b.add(http.Method.Post, "/v1/project/remove", API_PROJECT_REMOVE)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -160,6 +168,8 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
         }
         let rid: u32 = req.route_id()
         let owner_call: bool = rid == API_ARCHIVE || rid == API_READ || rid == API_BRAIN || rid == API_APPROVE || rid == API_PAUSE
+            // A project names a folder agents may write to.
+            || rid == API_PROJECT || rid == API_PROJECT_REMOVE
         if owner_call && !(role is .Owner) {
             return http.Response.status(403u16)
         }
@@ -264,6 +274,22 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
                 http.Answered { answer } => return answer,
             }
             return api_do(Cmd.Pause { on: body.on })
+        }
+        if rid == API_PROJECT {
+            let body: bringcore.Project = try {
+                req.json<bringcore.Project>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.AddProject { project: body })
+        }
+        if rid == API_PROJECT_REMOVE {
+            let body: ApiProjectName = try {
+                req.json<ApiProjectName>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.RemoveProject { name: body.name })
         }
         http.Response.status(404u16)
     }

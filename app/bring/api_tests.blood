@@ -151,6 +151,8 @@ test "every route refuses a call with no token and with a wrong token" {
             (http.Method.Post, "/v1/brain"),
             (http.Method.Post, "/v1/approve"),
             (http.Method.Post, "/v1/pause"),
+            (http.Method.Post, "/v1/project"),
+            (http.Method.Post, "/v1/project/remove"),
         ]
         for call in calls {
             assert api_tests_req(call.0, call.1, "", "")?.status == 401u16
@@ -373,5 +375,18 @@ test "an empty token never matches an empty token file" {
     provide { ApiFakeCore, Api("", ""), http.Call.Loopback } {
         let req = http.ClientRequest.new(.Get, "http://local.test/v1/state").with_header("Authorization", "Bearer ")?
         assert http.Call.execute(req)?.status == 401u16
+    }
+}
+
+test "adding and removing a project is owner only" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let body: str = "{\"name\":\"demo\",\"path\":\"/srv/demo\",\"mode\":\"Pr\",\"merge\":\"Ask\",\"autopilot\":true}"
+        assert api_tests_req(http.Method.Post, "/v1/project", "agent-1", body)?.status == 403u16
+        assert api_tests_req(http.Method.Post, "/v1/project/remove", "agent-1", "{\"name\":\"demo\"}")?.status == 403u16
+        assert ApiFakeCtl.sends() == 0u64
+        assert api_tests_req(http.Method.Post, "/v1/project", "owner-1", body)?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.AddProject { project: bringcore.Project { name: "demo", path: "/srv/demo", mode: .Pr, autopilot: true } })
+        assert api_tests_req(http.Method.Post, "/v1/project/remove", "owner-1", "{\"name\":\"demo\"}")?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.RemoveProject { name: "demo" })
     }
 }
