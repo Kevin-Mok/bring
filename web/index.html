@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0d1117" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>bring</title>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body class="home">
+    <div class="app">
+      <div class="scrim" id="scrim" hidden></div>
+      <button class="edge" id="drawer-edge" type="button" aria-label="Open chat list"></button>
+      <aside class="drawer" id="drawer" aria-label="Chats">
+        <header class="drawer-top">
+          <h1>Home</h1>
+          <button class="small-button" id="search-toggle" type="button" aria-label="Search chats" aria-expanded="false">Search</button>
+        </header>
+        <label class="search-row" id="search-row" hidden>
+          <span class="visually-hidden">Search chats</span>
+          <input class="input" id="search" type="search" placeholder="Search chats" autocomplete="off" />
+        </label>
+        <div class="connection" id="connection" role="status" hidden>Not connected. Retrying.</div>
+        <nav class="rows" aria-label="Lists">
+          <button class="row" id="inbox-row" type="button">
+            <span>Inbox</span>
+            <span class="count" id="inbox-count">0</span>
+          </button>
+          <button class="row" id="archived-row" type="button">
+            <span>Archived</span>
+            <span class="count" id="archived-count">0</span>
+          </button>
+        </nav>
+        <section class="drawer-section">
+          <h2>Recents</h2>
+          <ul class="chat-list" id="chat-list">
+            <li class="empty">Loading chats.</li>
+          </ul>
+        </section>
+        <section class="drawer-section" id="task-section" hidden>
+          <h2>Tasks</h2>
+          <ul class="task-list" id="task-list"></ul>
+        </section>
+        <footer class="drawer-foot">
+          <button class="primary-button" id="new-chat" type="button">+ New chat</button>
+          <button class="small-button" id="settings" type="button">Settings</button>
+        </footer>
+      </aside>
+
+      <main class="main" id="main">
+        <section class="panel home-hint" id="home-screen" hidden>
+          <p class="empty">Choose a chat, or start one.</p>
+        </section>
+
+        <section class="chat" id="chat-screen" hidden>
+          <header class="chat-head">
+            <div class="chat-top">
+              <button class="small-button" id="chat-back" type="button">Back</button>
+              <button class="chat-title" id="chat-title" type="button"></button>
+              <button class="small-button" id="chat-archive" type="button">Archive</button>
+            </div>
+            <div class="chat-meta">
+              <label class="brain"
+                >Brain
+                <select class="input brain-select" id="chat-brain"></select>
+              </label>
+              <span class="quiet small" id="chat-project"></span>
+            </div>
+          </header>
+          <div class="messages" id="messages" aria-live="polite"></div>
+          <form class="composer" id="composer">
+            <p class="quiet small" id="composer-meta"></p>
+            <div class="composer-row">
+              <label class="visually-hidden" for="composer-text">Message</label>
+              <textarea class="input composer-text" id="composer-text" rows="1" placeholder="Message the CTO"></textarea>
+              <button class="primary-button send" id="send" type="submit">Send</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel" id="inbox-screen" hidden>
+          <header class="panel-head">
+            <button class="small-button" id="inbox-back" type="button">Back</button>
+            <h2>Inbox</h2>
+          </header>
+          <div class="card-list" id="inbox-list"></div>
+        </section>
+
+        <section class="panel" id="archived-screen" hidden>
+          <header class="panel-head">
+            <button class="small-button" id="archived-back" type="button">Back</button>
+            <h2>Archived</h2>
+          </header>
+          <div class="card-list" id="archived-list"></div>
+        </section>
+      </main>
+    </div>
+
+    <dialog class="sheet" id="sheet" aria-label="bring sheet"></dialog>
+    <div class="notice" id="notice" role="alert" hidden></div>
+    <noscript>bring needs JavaScript. Open the link from scripts/phone again.</noscript>
+  </body>
+</html>
