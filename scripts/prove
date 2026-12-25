@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# The live proof: runs the measurement rows of plans/bring.md's Verification table against a
+# real daemon in a throwaway HOME, then prints one PASS, FAIL or SKIP line per row with the
+# number it measured.
+#
+# The agents are fake scripts placed first on PATH, printing the lines in tests/fixtures; no
+# real model, no network and never the real HOME. `--port` defaults to 7419 so a daemon the
+# captain is using keeps running. Everything started here is stopped again, also after Ctrl+C.
+#
+# usage: scripts/prove [--port N] [--idle-seconds N] [--status-ms N] [--keep | -h]
+#
+# Environment: BRING_BIN names the binary, BRING_PORT tells `bring serve` its port.
+# Exit: 0 every row passed (a SKIP needs a reason it could not measure), 1 a row failed,
+#       2 bad usage.
+set -uo pipefail
+export LC_NUMERIC=C
+
+prog=scripts/prove
+port=7419
+idle_seconds=60
+status_ms=20
+keep=0
+
+usage() {
+  cat <<EOF
+usage: $prog [--port N] [--idle-seconds N] [--status-ms N] [--keep | -h]
+
+  Runs the live proof against a throwaway HOME and prints one line per row:
+    status        bring status --json median of 30 runs, at most $status_ms ms
+    idle          the idle daemon under 1% CPU and 50 MB over $idle_seconds seconds
+    kill-restart  kill -9 mid-task, restart: chat intact, task queued, worktree kept
+    tokens        both token files mode 0600
+    auth          no token gives 401 and the agent token on /v1/approve gives 403
+    loopback      the port refused on any address but loopback
+    second-daemon a second daemon exits 1
+
+  --port N          listen on N (default $port)
+  --idle-seconds N  measure the idle daemon for N seconds (default $idle_seconds)
+  --status-ms N     the status median must be at most N ms (default $status_ms)
+  --keep            keep the throwaway HOME and print its path
+  -h, --help        show this help
+
+  Environment: BRING_BIN the binary (default: ./bring, then bring on PATH)
+               BRING_PORT overridden by --port for every daemon started here
+  Exit: 0 all rows passed, 1 a row failed, 2 bad usage.
+
+Example:
+  scripts/prove
+  scripts/prove --port 7419 --keep
+EOF
+}
+
+die() { printf '%s\n' "error: $*" >&2; exit 1; }
+bad_usage() { printf '%s\n' "error: $1" >&2; usage >&2; exit 2; }
+
+is_num() { [[ ${1:-} =~ ^[0-9]+$ ]]; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --port|--idle-seconds|--status-ms)
+      [ $# -ge 2 ] || bad_usage "$1 needs a number"
+      is_num "$2" || bad_usage "$1 takes a whole number, not \"$2\""
+      case "$1" in
+        --port) port=$2 ;;
+        --idle-seconds) idle_seconds=$2 ;;
+        --status-ms) status_ms=$2 ;;
+      esac
+      shift ;;
+    --keep) keep=1 ;;
+    --) shift; break ;;
+    -*) bad_usage "unknown option $1 (try --help)" ;;
+    *) bad_usage "unexpected argument: $1" ;;
+  esac
+  shift
+done
+[ $# -eq 0 ] || bad_usage "unexpected argument: $1"
+[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || bad_usage "--port must be 1..65535"
+[ "$idle_seconds" -ge 1 ] || bad_usage "--idle-seconds must be at least 1"
+[ "$status_ms" -ge 1 ] || bad_usage "--status-ms must be at least 1"
+
+rows="status idle kill-restart tokens auth loopback second-daemon"
+
+skip_all() {
+  local row
+  for row in $rows; do printf 'SKIP %s 0 (%s)\n' "$row" "$1"; done
+  printf '\n0 PASS, 0 FAIL, %s SKIP (%s)\n' "$(wc -w <<<"$rows")" "$1"
+  exit 1
+}
+
+dir=$(cd "$(dirname "$0")/.." && pwd) || die "cannot find the repository"
+
+bin=${BRING_BIN:-}
+if [ -z "$bin" ] && [ -x "$dir/bring" ]; then bin=$dir/bring; fi
+if [ -z "$bin" ]; then bin=$(command -v bring 2>/dev/null || true); fi
+[ -n "$bin" ] && [ -x "$bin" ] || skip_all "no bring binary: build one or set BRING_BIN"
+for tool in curl jq mktemp stat getconf sort awk git; do
+  command -v "$tool" >/dev/null 2>&1 || skip_all "$tool is not installed"
+done
+command -v python3 >/dev/null 2>&1 || skip_all "python3 is needed for the fake agents"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bring-prove.XXXXXX") || die "cannot make a temporary folder"
+home=$tmp/home
+state_dir=$home/.local/state/bring
+agent_tok_file=$state_dir/agent.token
+owner_tok_file=$state_dir/owner/token
+daemon_pid=""
+second_pid=""
+passes=0
+fails=0
+skips=0
+mkdir -p "$home" || die "cannot make $home"
+chmod 700 "$home"
+mkdir -p "$tmp/bin" "$home/.config/bring" || die "cannot make the throwaway folders"
+
+# Fake agents print one recorded turn and then wait, so a task that reaches Running stays
+# Running long enough for the kill. bwrap's --die-with-parent takes them down with the daemon.
+fake_agent() {
+  local name=$1 fixture=$2
+  {
+    printf '#!/bin/sh\n'
+    printf 'cat %q\n' "$dir/tests/fixtures/$fixture"
+    printf 'sleep 10\n'
+    printf 'exit 0\n'
+  } >"$tmp/bin/$name" || die "cannot write the fake $name"
+  chmod +x "$tmp/bin/$name"
+}
+fake_agent claude claude.jsonl
+fake_agent codex codex.jsonl
+fake_agent opencode opencode.jsonl
+fake_agent agy-runner agy.jsonl
+printf '#!/bin/sh\ncat %q\nexit 0\n' "$dir/tests/fixtures/quotarev.json" >"$tmp/bin/quotarev"
+chmod +x "$tmp/bin/quotarev"
+
+export HOME="$home" BRING_PORT="$port" PATH="$tmp/bin:$PATH"
+
+cleanup() {
+  trap - EXIT INT TERM
+  local i
+  if [ -n "$second_pid" ]; then
+    kill -TERM "$second_pid" 2>/dev/null || true
+    kill -KILL "$second_pid" 2>/dev/null || true
+  fi
+  if [ -n "$daemon_pid" ]; then
+    kill -TERM "$daemon_pid" 2>/dev/null || true
+    for i in 1 2 3 4 5 6; do
+      kill -0 "$daemon_pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL "$daemon_pid" 2>/dev/null || true
+    wait "$daemon_pid" 2>/dev/null || true
+  fi
+  if [ "$keep" -eq 1 ]; then
+    printf '\nkept: %s\n' "$tmp"
+  else
+    rm -rf "$tmp"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+printf 'bring live proof: port %s, home %s, binary %s\n' "$port" "$home" "$bin"
+
+start_daemon() {
+  "$bin" serve >>"$tmp/daemon.log" 2>&1 &
+  daemon_pid=$!
+}
+
+# 0 ready, 1 still not answering after the deadline, 2 the process died.
+wait_ready() {
+  local i code
+  for i in $(seq 1 200); do
+    if [ -s "$owner_tok_file" ]; then
+      code=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 1 \
+        -H "Authorization: Bearer $(cat "$owner_tok_file" 2>/dev/null)" \
+        "http://127.0.0.1:$port/v1/state" 2>/dev/null)
+      [ "$code" = 200 ] && return 0
+      kill -0 "$daemon_pid" 2>/dev/null || return 2
+    else
+      kill -0 "$daemon_pid" 2>/dev/null || return 2
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+row_fail() { fails=$((fails + 1)); printf 'FAIL %s %s\n' "$1" "$2"; }
+row_skip() { skips=$((skips + 1)); printf 'SKIP %s %s\n' "$1" "$2"; }
+row_pass() { passes=$((passes + 1)); printf 'PASS %s %s\n' "$1" "$2"; }
+
+tail_log() {
+  [ -s "$tmp/daemon.log" ] || return 0
+  printf '     daemon log:\n'
+  tail -5 "$tmp/daemon.log" 2>/dev/null | sed 's/^/     | /'
+}
+
+start_daemon
+wait_ready
+ready=$?
+if [ "$ready" -ne 0 ]; then
+  if [ "$ready" -eq 2 ]; then
+    why="the daemon exited before it answered on 127.0.0.1:$port"
+  else
+    why="the daemon did not answer on 127.0.0.1:$port within 20 seconds"
+  fi
+  for row in $rows; do row_fail "$row" "0 ($why)"; done
+  tail_log
+  printf '\n0 PASS, %s FAIL, 0 SKIP\n' "$fails"
+  exit 1
+fi
+
+owner=$(cat "$owner_tok_file")
+agent=$(cat "$agent_tok_file")
+
+# 1. bring status --json: median of 30 runs at most --status-ms.
+: >"$tmp/lat.txt"
+lat_rc=0
+i=0
+while [ $i -lt 30 ]; do
+  i=$((i + 1))
+  t0=$EPOCHREALTIME
+  "$bin" status --json >"$tmp/status.json" 2>"$tmp/status.err"
+  rc=$?
+  t1=$EPOCHREALTIME
+  if [ "$rc" -ne 0 ]; then
+    lat_rc=$rc
+    lat_why="run $i exited $rc"
+    break
+  fi
+  printf '%d\n' $(( ${t1/./} - ${t0/./} )) >>"$tmp/lat.txt"
+done
+if [ "$lat_rc" -eq 0 ] && ! jq -e '.state.seq != null' "$tmp/status.json" >/dev/null 2>&1; then
+  lat_rc=1 lat_why="output is not the state JSON"
+fi
+if [ "$lat_rc" -ne 0 ]; then
+  row_fail status "0 (${lat_why})"
+  tail_log
+else
+  median_us=$(sort -n "$tmp/lat.txt" | sed -n 15p)
+  max_us=$(sort -n "$tmp/lat.txt" | tail -1)
+  median_ms=$(awk -v u="$median_us" 'BEGIN{printf "%.2f", u/1000}')
+  max_ms=$(awk -v u="$max_us" 'BEGIN{printf "%.2f", u/1000}')
+  if [ "$median_us" -le $((status_ms * 1000)) ]; then
+    row_pass status "${median_ms}ms median of 30, max ${max_ms}ms"
+  else
+    row_fail status "${median_ms}ms median of 30 over ${status_ms}ms, max ${max_ms}ms"
+  fi
+fi
+
+# 2. The idle daemon: under 1% CPU and 50 MB over --idle-seconds.
+tick_of() { awk '{ sub(/^[^)]*\) /, ""); print $12 + $13 }' "/proc/$1/stat" 2>/dev/null; }
+rss_of() { awk '/^VmRSS:/{print $2}' "/proc/$1/status" 2>/dev/null; }
+tck=$(getconf CLK_TCK 2>/dev/null || echo 100)
+if ! kill -0 "$daemon_pid" 2>/dev/null; then
+  row_fail idle "0 (the daemon is not running)"
+else
+  ticks0=$(tick_of "$daemon_pid")
+  rss_kb=$(rss_of "$daemon_pid")
+  rss_kb=${rss_kb:-0}
+  rss_max=$rss_kb
+  e0=$EPOCHREALTIME
+  idle_end=$((SECONDS + idle_seconds))
+  idle_died=0
+  while [ "$SECONDS" -lt "$idle_end" ]; do
+    sleep 0.5
+    if ! kill -0 "$daemon_pid" 2>/dev/null; then idle_died=1; break; fi
+    rss_kb=$(rss_of "$daemon_pid")
+    if [ -n "$rss_kb" ] && [ "$rss_kb" -gt "$rss_max" ]; then rss_max=$rss_kb; fi
+  done
+  e1=$EPOCHREALTIME
+  ticks1=$(tick_of "$daemon_pid")
+  if [ "$idle_died" -eq 1 ] || [ -z "$ticks0" ] || [ -z "$ticks1" ]; then
+    row_fail idle "0 (the daemon stopped while being measured)"
+  else
+    seconds=$(awk -v a=$(( ${e1/./} )) -v b=$(( ${e0/./} )) 'BEGIN{printf "%.2f", (a-b)/1000000}')
+    cpu=$(awk -v d=$((ticks1 - ticks0)) -v t="$tck" -v s="$seconds" 'BEGIN{printf "%.1f", (d/t)/s*100}')
+    rss_mb=$(awk -v k="$rss_max" 'BEGIN{printf "%.1f", k/1024}')
+    if awk -v c="$cpu" -v m="$rss_mb" 'BEGIN{exit (c < 1.0 && m < 50.0) ? 0 : 1}'; then
+      row_pass idle "${cpu}% CPU, ${rss_mb}MB over ${idle_seconds}s"
+    else
+      row_fail idle "${cpu}% CPU, ${rss_mb}MB over ${idle_seconds}s (want under 1% and 50MB)"
+    fi
+  fi
+fi
+
+# POSTs a JSON body and leaves the answer in $tmp/api.json, its code in $tmp/api.code.
+api_post() {
+  curl -sS --noproxy '*' -o "$tmp/api.json" -w '%{http_code}' --max-time 5 \
+    -X POST -H "Authorization: Bearer $1" -H 'Content-Type: application/json' \
+    --data-binary "$3" "http://127.0.0.1:$port$2" >"$tmp/api.code" 2>/dev/null
+  cat "$tmp/api.json"
+}
+api_get() {
+  curl -sS --noproxy '*' --max-time 5 -H "Authorization: Bearer $owner" \
+    "http://127.0.0.1:$port/v1/state" 2>/dev/null
+}
+
+# 3. kill -9 during a task, restart: the chat survives, the task is queued, the worktree is kept.
+proj_ok=1
+mkdir -p "$tmp/proj" || proj_ok=0
+git init -q "$tmp/proj" || proj_ok=0
+proj_body=$(jq -nc --arg p "$tmp/proj" '{name:"prove",path:$p,mode:"Local",merge:"Ask",autopilot:false}')
+api_post "$owner" /v1/project "$proj_body" >/dev/null
+proj_code=$(cat "$tmp/api.code")
+if [ "$proj_ok" -eq 0 ]; then
+  row_fail kill-restart "0 (could not make a throwaway Git project)"
+elif [ "$proj_code" != 200 ]; then
+  row_fail kill-restart "0 (adding the project exited $proj_code)"
+else
+  chat=$(api_post "$owner" /v1/chat '{"project":"prove","text":"survive restart"}' | jq -r '.id // empty')
+  task=$(api_post "$owner" /v1/task \
+    "$(jq -nc --arg c "$chat" '{chat:$c,project:"prove",title:"survive restart",brief:"proof",check:"true"}')" \
+    | jq -r '.id // empty')
+  if [ -z "$chat" ] || [ -z "$task" ]; then
+    row_fail kill-restart "0 (could not make chat \"$chat\" and task \"$task\")"
+  else
+    worktree=$state_dir/worktrees/$task
+    running=0
+    started=$SECONDS
+    task_state=""
+    while [ $((SECONDS - started)) -lt 20 ]; do
+      body=$(api_get)
+      task_state=$(jq -r --arg t "$task" \
+        '([.state.tasks[]|select(.id==$t)][0] // null) | if . == null then "" else .state end' \
+        <<<"$body" 2>/dev/null)
+      if [ "$task_state" = Running ] && [ -d "$worktree" ]; then running=1; break; fi
+      kill -0 "$daemon_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if [ "$running" -eq 0 ]; then
+      row_fail kill-restart "0 (task \"$task\" did not reach Running with a worktree within 20s; state \"$task_state\"; check load and quota)"
+      tail_log
+    else
+      kill -9 "$daemon_pid" 2>/dev/null
+      wait "$daemon_pid" 2>/dev/null
+      daemon_pid=""
+      sleep 0.2
+      start_daemon
+      wait_ready
+      restarted=$?
+      if [ "$restarted" -ne 0 ]; then
+        row_fail kill-restart "0 (the daemon did not restart; wait exit $restarted)"
+        tail_log
+      else
+        body=$(api_get)
+        turns=$(jq -r --arg c "$chat" \
+          '([.state.chats[]|select(.id==$c)][0] // null) | if . == null then 0 else (.turns|length) end' \
+          <<<"$body" 2>/dev/null)
+        queued=$(jq -r --arg t "$task" \
+          '([.state.tasks[]|select(.id==$t)][0] // null) | if . == null then "missing" else .state end' \
+          <<<"$body" 2>/dev/null)
+        kept=0
+        [ -d "$worktree" ] && kept=1
+        if [ "${turns:-0}" -ge 1 ] && [ "$queued" = Queued ] && [ "$kept" -eq 1 ]; then
+          row_pass kill-restart "${turns} chat turn(s) intact, task queued, worktree kept"
+        else
+          row_fail kill-restart "${turns:-0} chat turn(s), task \"${queued:-missing}\", worktree kept $kept"
+          tail_log
+        fi
+      fi
+    fi
+  fi
+fi
+
+# 4. Both token files mode 0600.
+file_mode() { stat -c '%a' "$1" 2>/dev/null || printf 'missing'; }
+agent_mode=$(file_mode "$agent_tok_file")
+owner_mode=$(file_mode "$owner_tok_file")
+if [ "$agent_mode" = 600 ] && [ "$owner_mode" = 600 ]; then
+  row_pass tokens "$agent_mode/$owner_mode"
+else
+  row_fail tokens "$agent_mode/$owner_mode (want 600/600)"
+fi
+
+# 5. No token gives 401; the agent token on /v1/approve gives 403.
+no_auth=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 2 \
+  "http://127.0.0.1:$port/v1/state" 2>/dev/null)
+agent_approve=$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 2 \
+  -X POST -H "Authorization: Bearer $agent" -H 'Content-Type: application/json' \
+  --data-binary '{"task":"none"}' "http://127.0.0.1:$port/v1/approve" 2>/dev/null)
+if [ "$no_auth" = 401 ] && [ "$agent_approve" = 403 ]; then
+  row_pass auth "$no_auth/$agent_approve"
+else
+  row_fail auth "$no_auth/$agent_approve (want 401/403)"
+fi
+
+# 6. The port is refused on every address but loopback.
+nonloop=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+if [ -z "$nonloop" ]; then
+  row_skip loopback "0 (this host has no non-loopback address)"
+else
+  curl -sS --noproxy '*' --connect-timeout 1 --max-time 2 -o /dev/null \
+    "http://$nonloop:$port/v1/state" >/dev/null 2>&1
+  connect_rc=$?
+  if [ "$connect_rc" -eq 7 ]; then
+    row_pass loopback "refused on $nonloop"
+  else
+    row_fail loopback "not refused on $nonloop (curl exit $connect_rc)"
+  fi
+fi
+
+# 7. A second daemon on the same port exits 1.
+second_pid=""
+"$bin" serve >"$tmp/second.log" 2>&1 &
+second_pid=$!
+i=0
+while [ $i -lt 50 ]; do
+  i=$((i + 1))
+  kill -0 "$second_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$second_pid" 2>/dev/null; then
+  kill -TERM "$second_pid" 2>/dev/null
+  sleep 0.3
+  kill -KILL "$second_pid" 2>/dev/null
+  wait "$second_pid" 2>/dev/null
+  row_fail second-daemon "still running after 5s"
+else
+  wait "$second_pid" 2>/dev/null
+  second_rc=$?
+  if [ "$second_rc" -eq 1 ]; then
+    row_pass second-daemon "exit 1"
+  else
+    row_fail second-daemon "exit $second_rc (want 1)"
+  fi
+fi
+second_pid=""
+
+printf '\n%s PASS, %s FAIL, %s SKIP\n' "$passes" "$fails" "$skips"
+[ "$fails" -eq 0 ] && [ "$passes" -gt 0 ] && exit 0
+exit 1
