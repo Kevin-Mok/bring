@@ -1,0 +1,305 @@
+/// Tests for the `state-fold` card: events become state, and state becomes a brief.
+namespace bringcore
+
+priv fn state_test_event(seq: u64, kind: Kind, chat: str, task: str, text: str) -> Event {
+    Event { seq: seq, at_ms: seq.to_i64() * 1000i64, kind: kind, chat: chat.clone(), task: task.clone(), text: text.clone() }
+}
+
+priv fn state_test_repeat(text: str, n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push(text) }
+    out
+}
+
+priv fn state_test_note(i: u64, chars: u64) -> str {
+    let out = "note$i-"
+    out.push(state_test_repeat("x", chars))
+    out
+}
+
+priv fn state_test_chat(seq: u64, chat: str, project: str) -> Event {
+    state_test_event(seq, .ChatMade, chat, "", project)
+}
+
+priv fn state_test_task(chat: str, id: str, title: str, project: str) -> Task {
+    Task { id: id.clone(), chat: chat.clone(), project: project.clone(), title: title.clone(), brief: "brief", check: "check" }
+}
+
+test "a chat starts on claude sonnet low" {
+    let s = replay([state_test_chat(1, "c1", "proj")])
+    assert s.seq == 1
+    assert s.chats.len() == 1
+    assert s.chats[0].id == "c1"
+    assert s.chats[0].project == "proj"
+    assert s.chats[0].brain == Brain { lane: .Claude, model: "sonnet", effort: "low" }
+    assert s.chats[0].title == ""
+    assert s.chats[0].session == ""
+    assert s.chats[0].archived == false
+    assert s.chats[0].unread == 0
+}
+
+test "the first message titles a chat at 40 bytes" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .UserSaid, "c1", "", "0123456789012345678901234567890123456789012345"),
+        state_test_event(3, .UserSaid, "c1", "", "second"),
+    ])
+    assert s.chats[0].title == "0123456789012345678901234567890123456789"
+}
+
+test "a title from the agent wins over the first message" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .UserSaid, "c1", "", "first"),
+        state_test_event(3, .ChatTitled, "c1", "", "Sidebar polish"),
+    ])
+    assert s.chats[0].title == "Sidebar polish"
+    apply(mut s, state_test_event(4, .UserSaid, "c1", "", "later"))
+    assert s.chats[0].title == "Sidebar polish"
+}
+
+test "a user message restores an archived chat and clears unread" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .UserSaid, "c1", "", "one"),
+        state_test_event(3, .TurnDone, "c1", "", ""),
+        state_test_event(4, .ChatArchived, "c1", "", ""),
+    ])
+    assert s.chats[0].archived == true
+    assert s.chats[0].unread == 1
+    apply(mut s, state_test_event(5, .UserSaid, "c1", "", "two"))
+    assert s.chats[0].archived == false
+    assert s.chats[0].unread == 0
+    assert s.chats[0].busy == true
+}
+
+test "archive and restore set the flag" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .ChatArchived, "c1", "", ""),
+    ])
+    assert s.chats[0].archived == true
+    apply(mut s, state_test_event(3, .ChatRestored, "c1", "", ""))
+    assert s.chats[0].archived == false
+}
+
+test "a brain switch clears the session" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .SessionSet, "c1", "", "sess-1"),
+    ])
+    assert s.chats[0].session == "sess-1"
+    let b = Brain { lane: .Codex, model: "gpt-5", effort: "low" }
+    apply(mut s, state_test_event(3, .BrainSet, "c1", "", std.json.encode(b)))
+    assert s.chats[0].brain == b
+    assert s.chats[0].session == ""
+}
+
+test "notes keep the last 30" {
+    let s = State {}
+    for i in 0..31u64 { apply(mut s, state_test_event(i + 1, .NoteAdded, "", "", "n$i")) }
+    assert s.notes.len() == 30
+    assert s.notes[0] == "n1"
+    assert s.notes[29] == "n30"
+}
+
+test "turns keep the last 5,000" {
+    let s = replay([state_test_chat(1, "c1", "")])
+    for i in 0..5001u64 { apply(mut s, state_test_event(i + 2, .AgentText, "c1", "", "t$i")) }
+    assert s.chats[0].turns.len() == 5000
+    assert s.chats[0].turns[0].text == "t1"
+    assert s.chats[0].turns[4999].text == "t5000"
+}
+
+test "a finished turn clears busy and counts unread once" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .UserSaid, "c1", "", "one"),
+        state_test_event(3, .TurnDone, "c1", "", ""),
+    ])
+    assert s.chats[0].busy == false
+    assert s.chats[0].unread == 1
+    apply(mut s, state_test_event(4, .TurnDone, "c1", "", ""))
+    assert s.chats[0].unread == 1
+    apply(mut s, state_test_event(5, .TurnFailed, "c1", "", "boom"))
+    assert s.chats[0].unread == 1
+    apply(mut s, state_test_event(6, .UserSaid, "c1", "", "again"))
+    assert s.chats[0].busy == true
+    apply(mut s, state_test_event(7, .TurnFailed, "c1", "", "boom"))
+    assert s.chats[0].busy == false
+    assert s.chats[0].unread == 1
+}
+
+test "a task added from json starts queued" {
+    let t = state_test_task("c1", "t1", "Sidebar fix", "proj")
+    let s = replay([
+        state_test_chat(1, "c1", "proj"),
+        state_test_event(2, .TaskAdded, "c1", "t1", std.json.encode(t)),
+    ])
+    assert s.tasks.len() == 1
+    assert s.tasks[0].id == "t1"
+    assert s.tasks[0].chat == "c1"
+    assert s.tasks[0].title == "Sidebar fix"
+    assert s.tasks[0].state == .Queued
+    assert s.tasks[0].tries == 0
+}
+
+test "a task start records the lane, a try and the start time" {
+    let t = state_test_task("c1", "t1", "Sidebar fix", "proj")
+    let b = Brain { lane: .Od, model: "opendesign/deepseek-v4.1-flash-eco", effort: "" }
+    let s = replay([
+        state_test_chat(1, "c1", "proj"),
+        state_test_event(2, .TaskAdded, "c1", "t1", std.json.encode(t)),
+        state_test_event(3, .TaskStarted, "c1", "t1", std.json.encode(b)),
+    ])
+    assert s.tasks[0].state == .Running
+    assert s.tasks[0].tries == 1
+    assert s.tasks[0].started_ms == 3000
+    match s.tasks[0].lane {
+        .Some(l) => assert l == Lane.Od,
+        .None => assert false,
+    }
+}
+
+test "a finished task ignores a late start" {
+    let t = state_test_task("c1", "t1", "Sidebar fix", "proj")
+    let b = Brain { lane: .Od, model: "m", effort: "" }
+    let s = replay([
+        state_test_chat(1, "c1", "proj"),
+        state_test_event(2, .TaskAdded, "c1", "t1", std.json.encode(t)),
+        state_test_event(3, .TaskStarted, "c1", "t1", std.json.encode(b)),
+        state_test_event(4, .TaskPassed, "c1", "t1", "3 files changed"),
+    ])
+    assert s.tasks[0].state == .Ready
+    apply(mut s, state_test_event(5, .TaskStarted, "c1", "t1", std.json.encode(b)))
+    assert s.tasks[0].state == .Ready
+    assert s.tasks[0].tries == 1
+}
+
+test "a passed task records the diff and a failed one the reason" {
+    let t1 = state_test_task("c1", "t1", "One", "proj")
+    let t2 = state_test_task("c1", "t2", "Two", "proj")
+    let s = replay([
+        state_test_chat(1, "c1", "proj"),
+        state_test_event(2, .TaskAdded, "c1", "t1", std.json.encode(t1)),
+        state_test_event(3, .TaskAdded, "c1", "t2", std.json.encode(t2)),
+        state_test_event(4, .TaskPassed, "c1", "t1", "3 files changed"),
+        state_test_event(5, .TaskFailed, "c1", "t2", "check exited 1"),
+    ])
+    assert s.tasks[0].state == .Ready
+    assert s.tasks[0].note == "3 files changed"
+    assert s.tasks[1].state == .Failed
+    assert s.tasks[1].note == "check exited 1"
+}
+
+test "stop and merge set the state" {
+    let t = state_test_task("c1", "t1", "One", "proj")
+    let s = replay([
+        state_test_chat(1, "c1", "proj"),
+        state_test_event(2, .TaskAdded, "c1", "t1", std.json.encode(t)),
+        state_test_event(3, .TaskStopped, "c1", "t1", "stopped by the owner"),
+    ])
+    assert s.tasks[0].state == .Stopped
+    assert s.tasks[0].note == "stopped by the owner"
+    apply(mut s, state_test_event(4, .TaskMerged, "c1", "t1", "merged into main"))
+    assert s.tasks[0].state == .Merged
+}
+
+test "duplicate and older events are ignored" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .UserSaid, "c1", "", "one"),
+    ])
+    assert s.chats[0].turns.len() == 1
+    apply(mut s, state_test_event(2, .UserSaid, "c1", "", "again"))
+    assert s.chats[0].turns.len() == 1
+    apply(mut s, state_test_event(1, .ChatTitled, "c1", "", "Old"))
+    assert s.chats[0].title == "one"
+    assert s.seq == 2
+}
+
+test "pause and resume set the flag" {
+    let s = replay([state_test_event(1, .Paused, "", "", "")])
+    assert s.paused == true
+    apply(mut s, state_test_event(2, .Resumed, "", "", ""))
+    assert s.paused == false
+}
+
+test "malformed task and brain text is ignored" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .TaskAdded, "c1", "t1", "not json"),
+        state_test_event(3, .SessionSet, "c1", "", "sess-1"),
+        state_test_event(4, .BrainSet, "c1", "", "not json"),
+        state_test_event(5, .Usage, "c1", "", "not a number"),
+    ])
+    assert s.tasks.len() == 0
+    assert s.chats[0].session == "sess-1"
+    assert s.chats[0].brain.lane == .Claude
+    assert s.chats[0].context_tokens == 0
+}
+
+test "a usage line sets the context tokens" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .Usage, "c1", "", "54321"),
+    ])
+    assert s.chats[0].context_tokens == 54321
+}
+
+test "the brief fits 4,000 bytes and keeps the newest notes" {
+    let s = replay([state_test_chat(1, "c1", "proj")])
+    for i in 0..30u64 { apply(mut s, state_test_event(i + 2, .NoteAdded, "", "", state_test_note(i, 300))) }
+    let b = brief(s, "c1")
+    assert b.len() <= 4000
+    assert b.contains("note29-")
+    assert !b.contains("note0-")
+}
+
+test "the brief drops task lines when the queue alone is too big" {
+    let s = replay([state_test_chat(1, "c1", "proj")])
+    for i in 0..200u64 {
+        let t = state_test_task("c1", "t$i", state_test_repeat("T", 40), "proj")
+        apply(mut s, state_test_event(i + 2, .TaskAdded, "c1", "t$i", std.json.encode(t)))
+    }
+    let b = brief(s, "c1")
+    assert b.len() <= 4000
+    assert b.starts_with("bring brief")
+}
+
+test "one chat's text never appears in another's brief" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_chat(2, "c2", ""),
+        state_test_event(3, .UserSaid, "c1", "", "alpha secret"),
+        state_test_event(4, .UserSaid, "c2", "", "beta secret"),
+    ])
+    assert brief(s, "c1").contains("beta secret") == false
+    assert brief(s, "c2").contains("alpha secret") == false
+}
+
+test "the brief shows the queue, the running task and this chat's result" {
+    let t1 = state_test_task("c1", "t1", "Sidebar fix", "proj")
+    let t2 = state_test_task("c1", "t2", "Reload bug", "proj")
+    let t3 = state_test_task("c2", "t3", "Other chat work", "proj")
+    let t4 = state_test_task("c1", "t4", "Sidebar polish", "proj")
+    let b = Brain { lane: .Od, model: "m", effort: "" }
+    let s = replay([
+        state_test_chat(1, "c1", "proj"),
+        state_test_chat(2, "c2", "proj"),
+        state_test_event(3, .TaskAdded, "c1", "t1", std.json.encode(t1)),
+        state_test_event(4, .TaskStarted, "c1", "t1", std.json.encode(b)),
+        state_test_event(5, .TaskAdded, "c1", "t2", std.json.encode(t2)),
+        state_test_event(6, .TaskAdded, "c2", "t3", std.json.encode(t3)),
+        state_test_event(7, .TaskAdded, "c1", "t4", std.json.encode(t4)),
+        state_test_event(8, .TaskPassed, "c2", "t3", "done"),
+        state_test_event(9, .TaskPassed, "c1", "t4", "3 files changed"),
+        state_test_event(10, .NoteAdded, "", "", "sidebar work goes first"),
+    ])
+    let one = brief(s, "c1")
+    assert one.contains("running: Sidebar fix")
+    assert one.contains("queued: Reload bug")
+    assert one.contains("ready: Sidebar polish")
+    assert one.contains("sidebar work goes first")
+    assert one.contains("ready: Other chat work") == false
+}

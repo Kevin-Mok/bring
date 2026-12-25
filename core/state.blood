@@ -2,8 +2,258 @@
 /// The card `state-fold` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn apply(mut s: State, e: Event) { () }
+/// Applies one event. An event at or below the state's mark is already folded.
+/// `apply` never fails: text that does not decode, and events for unknown chats or
+/// tasks, are dropped rather than raised.
+pub fn apply(mut s: State, e: Event) {
+    if e.seq <= s.seq { return }
+    s.seq = e.seq
+    if e.kind == .ChatMade { state_chat_made(mut s, e) }
+    else if e.kind == .ChatTitled { state_set_title(mut s, e.chat, e.text) }
+    else if e.kind == .ChatArchived { state_set_archived(mut s, e.chat, true) }
+    else if e.kind == .ChatRestored { state_set_archived(mut s, e.chat, false) }
+    else if e.kind == .NoteAdded { state_add_note(mut s, e.text) }
+    else if e.kind == .UserSaid { state_user_said(mut s, e) }
+    else if e.kind == .AgentText { state_agent_line(mut s, e) }
+    else if e.kind == .AgentTool { state_agent_line(mut s, e) }
+    else if e.kind == .SessionSet { state_set_session(mut s, e) }
+    else if e.kind == .Usage { state_set_usage(mut s, e) }
+    else if e.kind == .TurnDone { state_turn_end(mut s, e.chat) }
+    else if e.kind == .TurnFailed { state_turn_end(mut s, e.chat) }
+    else if e.kind == .BrainSet { state_set_brain(mut s, e) }
+    else if e.kind == .TaskAdded { state_task_added(mut s, e) }
+    else if e.kind == .TaskStarted { state_task_started(mut s, e) }
+    else if e.kind == .TaskPassed { state_task_result(mut s, e, .Ready) }
+    else if e.kind == .TaskFailed { state_task_result(mut s, e, .Failed) }
+    else if e.kind == .TaskStopped { state_task_result(mut s, e, .Stopped) }
+    else if e.kind == .TaskMerged { state_task_result(mut s, e, .Merged) }
+    else if e.kind == .Paused { s.paused = true }
+    else if e.kind == .Resumed { s.paused = false }
+}
 
-pub fn replay(es: Vec<Event>) -> State { State {} }
+/// Folds a log in order and returns the state it ends in.
+pub fn replay(es: Vec<Event>) -> State {
+    let s = State {}
+    for e in es { apply(mut s, e) }
+    s
+}
 
-pub fn brief(s: State, chat: str) -> str { "" }
+/// The short shared brief a chat's next turn starts from: its title, the queue,
+/// the running tasks and its own results, then decisions. At most 4,000 bytes;
+/// the oldest decisions go first, then the last task lines, then a hard cut.
+pub fn brief(s: State, chat: str) -> str {
+    let head = state_brief_head(s, chat)
+    let notes = state_note_lines(s)
+    let tasks = state_task_lines(s, chat)
+    let total = head.len()
+    for n in notes { total += n.len() }
+    for t in tasks { total += t.len() }
+    let first = 0u64
+    while total > 4000 && first < notes.len() {
+        total -= notes[first].len()
+        first += 1
+    }
+    let last = tasks.len()
+    while total > 4000 && last > 0 {
+        last -= 1
+        total -= tasks[last].len()
+    }
+    let out = ""
+    out.push(head)
+    for i in first..notes.len() { out.push(notes[i]) }
+    for i in 0..last { out.push(tasks[i]) }
+    if out.len() <= 4000 { return out }
+    out[0..out.floor_char_boundary(4000)].clone()
+}
+
+/// A new chat starts on Claude `sonnet` `low`, and its first user message gives
+/// it a title until the agent names it.
+priv fn state_chat_made(mut s: State, e: Event) {
+    if state_chat_index(s, e.chat).is_some() { return }
+    s.chats.push(Chat {
+        id: e.chat.clone()
+        project: e.text.clone()
+        last_ms: e.at_ms
+        brain: Brain { lane: .Claude, model: "sonnet", effort: "low" }
+    })
+}
+
+priv fn state_chat_index(s: State, id: str) -> Option<u64> {
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn state_task_index(s: State, id: str) -> Option<u64> {
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn state_set_title(mut s: State, chat: str, title: str) {
+    let .Some(i) = state_chat_index(s, chat) else { return }
+    s.chats[i].title = title.clone()
+}
+
+priv fn state_set_archived(mut s: State, chat: str, on: bool) {
+    let .Some(i) = state_chat_index(s, chat) else { return }
+    s.chats[i].archived = on
+}
+
+priv fn state_add_note(mut s: State, text: str) {
+    s.notes.push(text.clone())
+    let len = s.notes.len()
+    if len > 30 {
+        let keep = s.notes.slice(len - 30, len)
+        s.notes = keep
+    }
+}
+
+/// A message from the owner unarchives the chat, clears its unread dot and makes
+/// it busy. Its first message is the fallback title.
+priv fn state_user_said(mut s: State, e: Event) {
+    let .Some(i) = state_chat_index(s, e.chat) else { return }
+    if s.chats[i].title.is_empty() {
+        let cut = e.text.floor_char_boundary(40)
+        s.chats[i].title = e.text[0..cut].clone()
+    }
+    s.chats[i].archived = false
+    s.chats[i].unread = 0
+    s.chats[i].busy = true
+    s.chats[i].last_ms = e.at_ms
+    state_push_turn(mut s, e, i)
+}
+
+priv fn state_agent_line(mut s: State, e: Event) {
+    let .Some(i) = state_chat_index(s, e.chat) else { return }
+    s.chats[i].last_ms = e.at_ms
+    state_push_turn(mut s, e, i)
+}
+
+/// One finished turn is one unread message. A turn that ends when the chat was
+/// not busy counts nothing, so a repeated `TurnDone` is harmless.
+priv fn state_turn_end(mut s: State, chat: str) {
+    let .Some(i) = state_chat_index(s, chat) else { return }
+    if s.chats[i].busy { s.chats[i].unread += 1 }
+    s.chats[i].busy = false
+}
+
+priv fn state_set_session(mut s: State, e: Event) {
+    let .Some(i) = state_chat_index(s, e.chat) else { return }
+    s.chats[i].session = e.text.clone()
+}
+
+priv fn state_set_usage(mut s: State, e: Event) {
+    let .Some(i) = state_chat_index(s, e.chat) else { return }
+    let n = state_u64(e.text)
+    let .Some(tokens) = n else { return }
+    s.chats[i].context_tokens = tokens
+}
+
+/// A brain switch starts a new session on the new lane, so the old ID is dropped.
+priv fn state_set_brain(mut s: State, e: Event) {
+    let .Some(i) = state_chat_index(s, e.chat) else { return }
+    let b = state_brain(e.text)
+    let .Some(brain) = b else { return }
+    s.chats[i].brain = brain
+    s.chats[i].session = ""
+}
+
+priv fn state_push_turn(mut s: State, e: Event, i: u64) {
+    s.chats[i].turns.push(e.clone())
+    let len = s.chats[i].turns.len()
+    if len > 5000 {
+        let keep = s.chats[i].turns.slice(len - 5000, len)
+        s.chats[i].turns = keep
+    }
+}
+
+priv fn state_task_added(mut s: State, e: Event) {
+    let t = state_task(e.text)
+    let .Some(task) = t else { return }
+    if state_task_index(s, task.id).is_some() { return }
+    s.tasks.push(task)
+}
+
+/// A start for a finished task is a late duplicate and changes nothing.
+priv fn state_task_started(mut s: State, e: Event) {
+    let .Some(i) = state_task_index(s, e.task) else { return }
+    let st = s.tasks[i].state
+    if st == .Ready || st == .Failed || st == .Stopped || st == .Merged { return }
+    s.tasks[i].state = .Running
+    s.tasks[i].tries += 1
+    s.tasks[i].started_ms = e.at_ms
+    let b = state_brain(e.text)
+    let .Some(brain) = b else { return }
+    s.tasks[i].lane = .Some(brain.lane)
+}
+
+priv fn state_task_result(mut s: State, e: Event, to: TaskState) {
+    let .Some(i) = state_task_index(s, e.task) else { return }
+    s.tasks[i].state = to
+    s.tasks[i].note = e.text.clone()
+}
+
+priv fn state_u64(text: str) -> Option<u64> { try std.text.parse_u64(text) }
+
+priv fn state_task(text: str) -> Option<Task> {
+    let t: Option<Task> = try std.json.decode<Task>(text)
+    let .Some(task) = t else { return .None }
+    if task.id.is_empty() { return .None }
+    .Some(task)
+}
+
+priv fn state_brain(text: str) -> Option<Brain> {
+    let b: Option<Brain> = try std.json.decode<Brain>(text)
+    b
+}
+
+priv fn state_lane_name(lane: Lane) -> str {
+    match lane {
+        .Od => "od"
+        .Codex => "codex"
+        .Zai => "zai"
+        .Free => "free"
+        .Claude => "claude"
+        .Agy => "agy"
+        .Go => "go"
+    }
+}
+
+priv fn state_brief_head(s: State, chat: str) -> str {
+    let head = "bring brief\n"
+    let .Some(i) = state_chat_index(s, chat) else { return head }
+    if s.chats[i].title.is_empty() { head.push("chat: (untitled)\n") }
+    else { head.push("chat: ${s.chats[i].title}\n") }
+    if s.chats[i].project.is_empty() { head.push("project: all\n") }
+    else { head.push("project: ${s.chats[i].project}\n") }
+    head
+}
+
+/// Decisions are shared by every chat, oldest first.
+priv fn state_note_lines(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in s.notes { out.push("- ${n}\n") }
+    out
+}
+
+/// Running and queued tasks are shared; only this chat's own results come back.
+priv fn state_task_lines(s: State, chat: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.tasks {
+        if t.state == .Running || t.state == .Checking { out.push(state_task_line("running", t)) }
+        else if t.state == .Queued { out.push(state_task_line("queued", t)) }
+        else if t.state == .Ready && t.chat == chat { out.push(state_task_line("ready", t)) }
+        else if t.state == .Failed && t.chat == chat { out.push(state_task_line("failed", t)) }
+        else if t.state == .Stopped && t.chat == chat { out.push(state_task_line("stopped", t)) }
+    }
+    out
+}
+
+priv fn state_task_line(tag: str, t: Task) -> str {
+    let lane = "no lane"
+    if t.lane is .Some(l) { lane = state_lane_name(l) }
+    "- $tag: ${t.title} (${t.project}) [$lane]\n"
+}
