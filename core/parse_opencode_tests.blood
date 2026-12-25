@@ -1,0 +1,103 @@
+/// Tests for `core/parse_opencode.blood`: one line of `opencode run --format json`.
+namespace bringcore
+
+/// The recorded fixture lines, one per output line.
+priv fn opencode_fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text("tests/fixtures/$name")?
+    text.lines()
+}
+
+test "the recorded run gives sessions, a tool, usage, text and done" {
+    provide { std.sys.SystemFs } {
+        let lines: Vec<str> = opencode_fixture("opencode.jsonl")?
+        assert lines.len() == 6
+
+        let opened: Vec<Out> = opencode_line(lines[0])
+        assert opened == [Out.Session("ses_d5567fd6effe3Az5DZMmQTTtvm")]
+
+        let tool: Vec<Out> = opencode_line(lines[1])
+        assert tool == [Out.Tool("shell cat note.txt")]
+
+        let after_tool: Vec<Out> = opencode_line(lines[2])
+        assert after_tool == [Out.Usage(20668)]
+
+        assert opencode_line(lines[3]) == [Out.Session("ses_d5567fd6effe3Az5DZMmQTTtvm")]
+
+        let said: Vec<Out> = opencode_line(lines[4])
+        assert said.len() == 1
+        if said[0] is .Text(t) { assert t.contains("hello fixture") } else { assert false }
+
+        let ended: Vec<Out> = opencode_line(lines[5])
+        assert ended == [Out.Usage(20809), Out.Done]
+    }
+}
+
+test "the recorded failed run says why" {
+    provide { std.sys.SystemFs } {
+        let lines: Vec<str> = opencode_fixture("opencode_fail.jsonl")?
+        assert lines.len() == 1
+        let failed: Vec<Out> = opencode_line(lines[0])
+        assert failed.len() == 1
+        if failed[0] is .Failed(why) {
+            assert why.contains("opendesign/no-such")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a half line, junk, reasoning and an unknown type give nothing" {
+    assert opencode_line("") == []
+    assert opencode_line("not json") == []
+    assert opencode_line("{\"type\":\"text\",\"part\":{\"text\":\"cut") == []
+    assert opencode_line("{\"type\":\"reasoning\",\"part\":{\"text\":\"hmm\"}}") == []
+    assert opencode_line("{\"type\":\"whatever\",\"part\":{\"text\":\"hi\"}}") == []
+    assert opencode_line("{}") == []
+    assert opencode_line("{\"type\":\"step_start\"}") == []
+}
+
+test "a step that ran tools counts usage and a step without tokens counts nothing" {
+    let tools: str = "{\"type\":\"step_finish\",\"part\":{\"reason\":\"tool-calls\",\"tokens\":{\"input\":10,\"cache\":{\"read\":5,\"write\":2}}}}"
+    assert opencode_line(tools) == [Out.Usage(17)]
+
+    let bare: str = "{\"type\":\"step_finish\",\"part\":{\"reason\":\"tool-calls\"}}"
+    assert opencode_line(bare) == []
+
+    let zero: str = "{\"type\":\"step_finish\",\"part\":{\"reason\":\"tool-calls\",\"tokens\":{\"input\":0,\"cache\":{\"read\":0,\"write\":0}}}}"
+    assert opencode_line(zero) == []
+}
+
+test "a tool keeps its name and its first useful argument" {
+    let edit: str = "{\"type\":\"tool_use\",\"part\":{\"tool\":\"edit\",\"state\":{\"input\":{\"filePath\":\"src/main.rs\"}}}}"
+    assert opencode_line(edit) == [Out.Tool("edit src/main.rs")]
+
+    let bare: str = "{\"type\":\"tool_use\",\"part\":{\"tool\":\"task\"}}"
+    assert opencode_line(bare) == [Out.Tool("task")]
+
+    let custom: str = "{\"type\":\"tool_use\",\"part\":{\"tool\":\"custom\",\"input\":{\"n\":4,\"note\":\"x\"}}}"
+    assert opencode_line(custom) == [Out.Tool("custom x")]
+}
+
+test "a tool line stays short and an error step fails with its message" {
+    let command: str = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let line: str = "{\"type\":\"tool_use\",\"part\":{\"tool\":\"shell\",\"state\":{\"input\":{\"command\":\"$command\"}}}}"
+    let outs: Vec<Out> = opencode_line(line)
+    assert outs.len() == 1
+    if outs[0] is .Tool(t) {
+        assert t.starts_with("shell 0123")
+        // "shell " plus at most 100 bytes of detail plus "..."
+        assert t.len() <= 106
+        assert t.ends_with("...")
+    } else {
+        assert false
+    }
+
+    let failed: str = "{\"type\":\"step_finish\",\"part\":{\"reason\":\"error\",\"tokens\":{\"input\":1},\"error\":{\"message\":\"no route\"}}}"
+    let ended: Vec<Out> = opencode_line(failed)
+    assert ended == [Out.Usage(1), Out.Failed("no route")]
+}
+
+test "a multi-line command shows its first line and text without a part says nothing" {
+    assert opencode_line("{\"type\":\"tool_use\",\"part\":{\"tool\":\"shell\",\"state\":{\"input\":{\"command\":\"cd a\\nls\"}}}}") == [Out.Tool("shell cd a")]
+    assert opencode_line("{\"type\":\"text\"}") == []
+}

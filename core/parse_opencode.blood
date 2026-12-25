@@ -2,4 +2,189 @@
 /// The card `parse-opencode` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn opencode_line(s: str) -> Vec<Out> { [] }
+/// One line of `opencode run --format json`. Never fails: anything that is not a
+/// recognised event gives an empty list.
+pub fn opencode_line(s: str) -> Vec<Out> {
+    let src: Vec<u8> = std.bytes.of_str(s)
+    match try { opencode_outs(src.view_of())? } catch { std.json.Bad { .. } => .None } {
+        .Some(outs) => outs,
+        .None => [],
+    }
+}
+
+priv fn opencode_outs(src: [u8]) -> Option<Vec<Out>> fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    if !(root.kind()? is .Object) { return .None }
+    let what: str = opencode_str(root, "type")?
+    if what == "step_start" {
+        return match root.opt_str("sessionID")? {
+            .Some(id) => {
+                let outs: Vec<Out> = []
+                outs.push(Out.Session(move id))
+                .Some(outs)
+            },
+            .None => .None,
+        }
+    }
+    // A failed run often ends on a bare error event instead of a step.
+    if what == "error" {
+        let outs: Vec<Out> = []
+        outs.push(Out.Failed(opencode_error(root)?))
+        return .Some(outs)
+    }
+    match root.opt_field("part")? {
+        .None => .None,
+        .Some(part) => opencode_part_outs(part, what)?,
+    }
+}
+
+/// One event that carries a `part`: text, a tool call or the end of a step.
+priv fn opencode_part_outs(part: std.json.Cursor, what: str) -> Option<Vec<Out>> fails { std.json.Bad } {
+    if what == "text" {
+        return match part.opt_str("text")? {
+            .Some(t) => {
+                let outs: Vec<Out> = []
+                outs.push(Out.Text(move t))
+                .Some(outs)
+            },
+            .None => .None,
+        }
+    }
+    if what == "tool_use" { return opencode_tool(part)? }
+    if what == "step_finish" { return opencode_step(part)? }
+    .None
+}
+
+priv fn opencode_tool(part: std.json.Cursor) -> Option<Vec<Out>> fails { std.json.Bad } {
+    let name: str = opencode_str(part, "tool")?
+    if name.is_empty() { return .None }
+    let state: Option<std.json.Cursor> = part.opt_field("state")?
+    let detail: str = match opencode_nested(state, "input")? {
+        .Some(input) => opencode_detail(input)?,
+        .None => match part.opt_field("input")? {
+            .Some(input) => opencode_detail(input)?,
+            .None => "",
+        },
+    }
+    let outs: Vec<Out> = []
+    outs.push(Out.Tool(opencode_tool_line(name, detail)))
+    .Some(outs)
+}
+
+/// The usage of a step, and `Done` on a stop or `Failed` on an error.
+priv fn opencode_step(part: std.json.Cursor) -> Option<Vec<Out>> fails { std.json.Bad } {
+    let reason: str = opencode_str(part, "reason")?
+    let used: u64 = opencode_usage(part)?
+    let outs: Vec<Out> = []
+    if used > 0u64 { outs.push(Out.Usage(used)) }
+    if reason == "stop" {
+        outs.push(Out.Done)
+    } else if reason == "error" {
+        outs.push(Out.Failed(opencode_part_error(part)?))
+    }
+    .Some(outs)
+}
+
+/// Input, cache read plus cache write; zero when a token field is missing.
+priv fn opencode_usage(part: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let tokens: Option<std.json.Cursor> = part.opt_field("tokens")?
+    let cache: Option<std.json.Cursor> = opencode_nested(tokens, "cache")?
+    let input: u64 = opencode_opt_count(tokens, "input")?
+    let read: u64 = opencode_opt_count(cache, "read")?
+    let write: u64 = opencode_opt_count(cache, "write")?
+    input + read + write
+}
+
+/// `bash cat note.txt`, and just the tool's name when the input holds no string.
+priv fn opencode_tool_line(name: str, detail: str) -> str {
+    let head: str = name.ascii_lower_str()
+    if detail.is_empty() { return head }
+    let short: str = opencode_short(detail)
+    "$head $short"
+}
+
+/// The interesting argument of a tool: a known key first, then any string. Empty when none.
+priv fn opencode_detail(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    for key in ["file_path", "path", "command", "pattern", "url", "query", "description"] {
+        let v: str = opencode_str(input, key)?
+        if !v.is_empty() { return v }
+    }
+    let it: std.json.Cursor = input
+    loop {
+        match it.next_field()? {
+            .None => break,
+            .Some(f) => {
+                if f.value.kind()? is .Str {
+                    let v: str = f.value.as_str()?
+                    if !v.is_empty() { return v }
+                }
+            },
+        }
+    }
+    ""
+}
+
+/// The first line of the detail, at most 100 bytes, so one tool stays one short line.
+priv fn opencode_short(raw: str) -> str {
+    let s: str = raw.trim().split("\n")[0].clone()
+    if s.len() <= 100u64 { return s }
+    let cut: u64 = s.floor_char_boundary(97u64)
+    let head: str = s[0..cut]
+    "$head..."
+}
+
+/// The message of an error event or of an error step.
+priv fn opencode_error(root: std.json.Cursor) -> str fails { std.json.Bad } {
+    match root.opt_field("error")? {
+        .None => "opencode failed",
+        .Some(err) => opencode_error_body(err)?,
+    }
+}
+
+priv fn opencode_part_error(part: std.json.Cursor) -> str fails { std.json.Bad } {
+    match part.opt_field("error")? {
+        .None => "opencode failed",
+        .Some(err) => opencode_error_body(err)?,
+    }
+}
+
+/// A message, else an error type, else a plain fallback.
+priv fn opencode_error_body(err: std.json.Cursor) -> str fails { std.json.Bad } {
+    let msg: str = opencode_str(err, "message")?
+    if !msg.is_empty() { return msg }
+    let kind: str = opencode_str(err, "type")?
+    if !kind.is_empty() { return kind }
+    "opencode failed"
+}
+
+/// The field under an optional cursor, when both exist.
+priv fn opencode_nested(obj: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match obj {
+        .None => .None,
+        .Some(c) => c.opt_field(key)?,
+    }
+}
+
+/// A number under an optional cursor, zero when it is missing.
+priv fn opencode_opt_count(obj: Option<std.json.Cursor>, key: str) -> u64 fails { std.json.Bad } {
+    match obj {
+        .None => 0u64,
+        .Some(c) => opencode_count(c, key)?,
+    }
+}
+
+/// A string field, or empty when it is missing, null or not a string.
+priv fn opencode_str(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => "",
+        .Some(v) => if v.kind()? is .Str { v.as_str()? } else { "" },
+    }
+}
+
+/// A count field, or zero when it is missing, null or not a number.
+priv fn opencode_count(obj: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => 0u64,
+        .Some(v) => if v.kind()? is .Number { v.as_u64() ?? 0u64 } else { 0u64 },
+    }
+}
