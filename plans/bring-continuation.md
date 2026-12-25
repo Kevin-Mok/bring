@@ -100,7 +100,7 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   passed and a real `BRING_BIN="$PWD/bring" scripts/prove --port 7419` run at
   load under 12 with `PASS kill-restart`; record the load. Commit as
   `test(prove): give the proof project a main commit`.
-- [ ] **integrated-gate**. Orchestrator only, on main: the commands under "Verification
+- [x] **integrated-gate**. Orchestrator only, on main: the commands under "Verification
   and delivery", plus `node --test web/page_test.mjs` and `scripts/phone_test.sh`.
   `scripts/prove` must show 7 PASS, no FAIL and no SKIP. Rerun once when the machine was
   busy. A real failure becomes one worker card named after the failing row.
@@ -128,7 +128,7 @@ above is ticked. After the last card Kevin takes over: `scripts/install --start`
   exit codes, source SHAs and review notes. Fetch, rebase onto origin/main,
   recheck and push main. Verify remote SHA. For rollback revert only the affected
   integration on main after review. Never force-push or rewrite published work.
-- [ ] On the integrated candidate run `scripts/vendor`, `blood check core app/bring app/gui`,
+- [x] On the integrated candidate run `scripts/vendor`, `blood check core app/bring app/gui`,
   `blood lint core app/bring app/gui`, `blood test core app/bring app/gui`,
   `scripts/install_test.sh`, and `blood build app/bring --release -o bring`.
   Run `BRING_BIN="$PWD/bring" scripts/prove --port 7419` with a free port.
@@ -293,3 +293,20 @@ from the wrong directory. All execution checks above await fresh results.
   intact, task queued, worktree kept`. Merge and fast-forward. Open gap: the
   60 s idle row, phone assets served by the daemon and the terminal and Pixel
   checks remain for the rerun of the gate and daily use.
+- integrated-gate, 2026-12-25, second run on main `a14ae0a` after both fix cards.
+  1-minute load 5.58 at the start and 3.87 at the proof. All exit 0:
+  `scripts/vendor`; `blood check core app/bring app/gui`; `blood lint core
+  app/bring app/gui` with 134 advice lines and 0 warnings; `blood test core
+  app/bring app/gui` 399 passed, 0 failed, 0 refused; `scripts/install_test.sh`
+  92 passed; `node --test web/page_test.mjs` 27 pass, 0 fail;
+  `scripts/phone_test.sh` 50 passed; `blood build app/bring --release -o bring`.
+  `BRING_BIN="$PWD/bring" scripts/prove --port 7419` exit 0 with `7 PASS, 0 FAIL,
+  0 SKIP`: status 1.95 ms median, 3.01 ms max; idle 0.2% CPU and 6.2 MB over 60
+  s; kill-restart 2 chat turns intact with task queued and worktree kept; tokens
+  600/600; auth 401/403; loopback refused on 192.168.0.185; second daemon exit
+  1. A throwaway-HOME daemon on 7419 then answered `GET /` 200 with bytes equal
+  to `web/index.html`, `GET /app.js` 200 with `text/javascript; charset=utf-8`
+  and bytes equal to `web/app.js`, and 200 for `style.css`, `manifest.json` and
+  `icon.svg`, while `/v1/state` without a token answered 401; that daemon and
+  its temporary folders were stopped and removed. Open: the terminal check at
+  three widths, the Pixel 9 physical check, and daily use as a whole.
