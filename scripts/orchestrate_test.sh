@@ -25,6 +25,7 @@ run() { # STATE SYSTEMD_RUN_RC ARGS...
   local state=$1 frc=$2; shift 2
   : >"$tmp/log"
   env HOME="$tmp/home" FAKE_LOG="$tmp/log" FAKE_STATE="$state" FAKE_RC="$frc" \
+    OPENDESIGN_API_KEY="${TEST_KEY-secret-value}" \
     BRING_SYSTEMCTL="$tmp/systemctl" BRING_SYSTEMD_RUN="$tmp/systemd-run" BRING_OPENCODE="$tmp/opencode" \
     "$script" "$@" >"$tmp/out" 2>&1
   rc=$?
@@ -38,7 +39,9 @@ run inactive 0 --dry-run; ok "dry run prints the command" '[ $rc -eq 0 ] && has 
 ok "dry run starts and writes nothing" '! has systemd-run log && [ ! -e "$tmp/home/.local" ]'
 run inactive 0;           ok "start launches the unit" '[ $rc -eq 0 ] && has --unit=bring-orch log'
 ok "start limits restarts and restarts after SIGTERM" 'has StartLimitBurst=4 log && has RestartForceExitStatus=SIGTERM log'
+ok "passes the key by name, never its value" 'grep -qE -- "--setenv=OPENDESIGN_API_KEY( |$)" "$tmp/log" && ! has secret-value log && ! has secret-value out'
 ok "log folder is private" '[ "$(stat -c %a "$tmp/home/.local/state/bring-continuation")" = 700 ]'
+TEST_KEY='' run inactive 0; ok "a missing key exits 1 and starts nothing" '[ $rc -eq 1 ] && has OPENDESIGN_API_KEY out && ! has systemd-run log'
 for state in active activating; do
   run $state 0;           ok "refuses a second one while $state" '[ $rc -eq 1 ] && ! has systemd-run log && has "already running" out'
 done

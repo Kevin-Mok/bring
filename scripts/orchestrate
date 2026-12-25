@@ -22,7 +22,8 @@ usage: $prog [--status | --stop | --dry-run | -h]
   --dry-run  Print the start command and change nothing.
   -h, --help Show this help.
 
-Environment: BRING_SYSTEMCTL, BRING_SYSTEMD_RUN, BRING_OPENCODE override the commands.
+Environment: OPENDESIGN_API_KEY must be set.
+             BRING_SYSTEMCTL, BRING_SYSTEMD_RUN, BRING_OPENCODE override the commands.
 Exit: 0 done, 1 failed or already running, 2 bad usage.
 
 Example:
@@ -61,10 +62,12 @@ fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin=$(command -v "$opencode") || die "opencode is not on PATH"
 log=$logs/orchestrator-$(date +%Y%m%dT%H%M%S).jsonl
+# User units do not inherit the shell's variables. The key goes by name, so its value stays out
+# of the command line and the dry run.
 # Four starts are the first run plus three restarts. systemd counts SIGTERM as a clean exit,
 # but that is how the orchestrator was lost before, so it restarts too. --stop never restarts.
 cmd=("$systemd_run" --user --unit="$unit" --description="bring orchestrator (1214-eco)"
-  --working-directory="$root" --setenv=PATH="$PATH" --nice=10
+  --working-directory="$root" --setenv=PATH="$PATH" --setenv=OPENDESIGN_API_KEY --nice=10
   -p StandardOutput="append:$log" -p StandardError="append:${log%.jsonl}.stderr"
   -p Restart=on-failure -p RestartForceExitStatus=SIGTERM -p RestartSec=60
   -p StartLimitIntervalSec=1d -p StartLimitBurst=4
@@ -76,6 +79,8 @@ if [ "$mode" = --dry-run ]; then
   exit 0
 fi
 [ "$running" -eq 0 ] || die "$unit is already running (see $prog --status)"
+[ -n "${OPENDESIGN_API_KEY:-}" ] || die "OPENDESIGN_API_KEY is not set: start this from your normal shell"
+export OPENDESIGN_API_KEY
 mkdir -p "$logs" && chmod 700 "$logs"
 # A failed run keeps its unit name until it is reset.
 "$systemctl" --user reset-failed "$unit" 2>/dev/null || true
