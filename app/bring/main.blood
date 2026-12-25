@@ -25,6 +25,27 @@ pub fn main_ports(raw: Option<str>) -> std.Result<MainPorts, str> {
 /// The loopback base for `port`. The daemon never listens anywhere else.
 pub fn main_base(port: u16) -> str { "http://127.0.0.1:$port" }
 
+/// The client's transport policy for `base`: only the canonical cleartext loopback base may use
+/// cleartext and private addresses. Every other base keeps `ClientReactorConfig.default()`, so a
+/// cleartext non-loopback host and a dial to a non-loopback address stay refused.
+pub fn main_client_config(base: str) -> http.ClientReactorConfig {
+    let loopback: bool = main_client_loopback(base)
+    http.ClientReactorConfig.default()
+        .with_allow_http(loopback)
+        .with_allow_private_ips(loopback)
+}
+
+/// Whether `base` is exactly the `http://127.0.0.1:<port>` shape `main_base` writes. The port
+/// must round-trip, so `07419`, a trailing slash, a query or a longer number is not accepted.
+priv fn main_client_loopback(base: str) -> bool {
+    let prefix: str = "http://127.0.0.1:"
+    if !base.starts_with(prefix) { return false }
+    let port: u16 = try { std.num.parse_u16(base[prefix.len..base.len])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return false,
+    }
+    port != 0u16 && main_base(port) == base
+}
+
 /// Where a command line goes before any work starts.
 @derive(Copy, Eq, Show)
 pub enum MainRoute { Ui, Status, Serve, Command }
@@ -46,7 +67,7 @@ pub fn main_wants_color(tty: bool, no_color: bool) -> bool {
 
 pub fn main() -> u8 {
     provide {
-        http.Client.Host,
+        std.sys.Host,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         terminal.TermWakeSys,
@@ -68,25 +89,32 @@ pub fn main() -> u8 {
             Option.None => false,
         }
         let color: bool = main_wants_color(std.sys.Stdio.is_tty(1), no_color)
-        match main_route(args, tty) {
-            MainRoute.Ui => return run_ui(base, token),
-            MainRoute.Status => {
-                let (code, out, err) = run_command(["status"], base, token, false)
-                return main_print(code, out, err)
-            },
-            MainRoute.Serve => {
-                let setup: ServeSetup = match serve_setup(home) {
-                    .Ok(s) => s,
-                    .Err(why) => return main_print(1u8, "", "bring serve: $why"),
-                }
-                provide { DaemonSourcesLive, Daemon(home.clone(), setup.projects.clone()), Api(setup.agent.clone(), setup.owner.clone()) } {
-                    return serve(ports.port)
-                }
-            },
-            MainRoute.Command => {
-                let (code, out, err) = run_command(args, base, token, color)
-                main_print(code, out, err)
-            },
+        // One client seam for every command and `run_ui`, built from the resolved base.
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(main_client_config(base)),
+        } {
+            match main_route(args, tty) {
+                MainRoute.Ui => return run_ui(base, token),
+                MainRoute.Status => {
+                    let (code, out, err) = run_command(["status"], base, token, false)
+                    return main_print(code, out, err)
+                },
+                MainRoute.Serve => {
+                    let setup: ServeSetup = match serve_setup(home) {
+                        .Ok(s) => s,
+                        .Err(why) => return main_print(1u8, "", "bring serve: $why"),
+                    }
+                    provide { DaemonSourcesLive, Daemon(home.clone(), setup.projects.clone()), Api(setup.agent.clone(), setup.owner.clone()) } {
+                        return serve(ports.port)
+                    }
+                },
+                MainRoute.Command => {
+                    let (code, out, err) = run_command(args, base, token, color)
+                    main_print(code, out, err)
+                },
+            }
         }
     }
 }

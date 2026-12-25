@@ -58,3 +58,40 @@ test "an invalid BRING_PORT is refused before anything binds or builds a client"
         assert why.contains("BRING_PORT")
     }
 }
+
+test "a loopback base gets a client that may reach it over cleartext" {
+    let expected: http.ClientReactorConfig = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    for port in [7410u16, 7419u16, 65535u16] {
+        assert main_client_config(main_base(port)) == expected
+    }
+}
+
+test "a cleartext non-loopback base keeps the client fail-closed" {
+    let refused: Vec<str> = [
+        "http://192.168.0.5:7419",
+        "http://10.0.0.1:7419",
+        "http://172.16.0.1:7419",
+        "http://localhost:7419",
+        "http://example.com:7419",
+        "https://127.0.0.1:7419",
+    ]
+    for base in refused {
+        assert main_client_config(base) == http.ClientReactorConfig.default()
+    }
+}
+
+test "a base that only looks loopback keeps the client fail-closed" {
+    let refused: Vec<str> = [
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:07419",
+        "http://127.0.0.1:7419/",
+        "http://127.0.0.1:74190",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:7419?x",
+    ]
+    for base in refused {
+        assert main_client_config(base) == http.ClientReactorConfig.default()
+    }
+}
