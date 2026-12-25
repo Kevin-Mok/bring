@@ -1,0 +1,182 @@
+/// `quota-read` card: quotarev JSON becomes `LaneQuota`, one per lane the lane table names.
+/// The fixture is the real `quotarev --json` recorded during bootstrap; every other test is a
+/// hand-written document so each rule is pinned on its own.
+namespace bringcore
+
+/// Reads the recorded fixture from the repo root, the core folder or a worktree checkout.
+priv fn quota_test_fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rel = "tests/fixtures/quotarev.json"
+    let path = for prefix in ["", "../", "../../"] {
+        let candidate = "$prefix$rel"
+        if std.sys.Fs.exists(candidate) ?? false { break candidate }
+    } else { rel }
+    std.sys.Fs.read_text(path)?
+}
+
+/// Index of `lane` in `q`, or `q.len()` when it is missing, so callers can assert presence first.
+priv fn quota_test_at(q: Vec<LaneQuota>, lane: Lane) -> u64 {
+    for i in 0..q.len() {
+        if q[i].lane == lane { return i }
+    }
+    q.len()
+}
+
+test "the recorded fixture maps every lane with its windows and model" {
+    provide { std.sys.SystemFs } {
+        let q: Vec<LaneQuota> = parse(quota_test_fixture()?)?
+
+        assert q.len() == 7u64
+
+        let claude = quota_test_at(q, .Claude)
+        assert claude < q.len()
+        assert q[claude].status == .Throttle
+        assert q[claude].five_hour_left == 84.0
+        assert q[claude].week_left == 95.0
+        assert q[claude].model == "sonnet"
+
+        let zai = quota_test_at(q, .Zai)
+        assert zai < q.len()
+        assert q[zai].status == .UseNow
+        assert q[zai].five_hour_left == 100.0
+        assert q[zai].week_left == 59.0
+        assert q[zai].model == "zai-coding-plan/glm-5.4"
+
+        let go = quota_test_at(q, .Go)
+        assert go < q.len()
+        assert q[go].status == .Throttle
+        assert q[go].five_hour_left == 100.0
+        assert q[go].week_left == 52.0
+        assert q[go].model == "opencode-go/deepseek-v4.1-flash"
+
+        let od = quota_test_at(q, .Od)
+        assert od < q.len()
+        assert q[od].status == .Surplus
+        assert q[od].five_hour_left == 0.0
+        assert q[od].week_left == 76.45462
+        assert q[od].model == "opendesign/deepseek-v4.1-flash-eco"
+
+        let codex = quota_test_at(q, .Codex)
+        assert codex < q.len()
+        assert q[codex].status == .Surplus
+        assert q[codex].five_hour_left == 59.0
+        assert q[codex].week_left == 80.0
+        assert q[codex].model == "gpt-6.3-astra"
+
+        let agy = quota_test_at(q, .Agy)
+        assert agy < q.len()
+        assert q[agy].status == .UseNow
+        assert q[agy].five_hour_left == 0.0
+        assert q[agy].week_left == 100.0
+        assert q[agy].model == "gemini-helium-low"
+
+        let free = quota_test_at(q, .Free)
+        assert free < q.len()
+        assert q[free].status == .UseNow
+        assert q[free].five_hour_left == 0.0
+        assert q[free].week_left == 0.0
+        assert q[free].model == "opencode/deepseek-v4.1-flash-free"
+    }
+}
+
+test "a missing window reads 0" {
+    let one = parse("{\"lanes\":[{\"provider\":\"claude\",\"available\":true,\"status\":\"SURPLUS\",\"windows\":[{\"id\":\"five_hour\",\"remaining_pct\":12.5}]}]}")?
+    assert one.len() == 1u64
+    assert one[0].lane == .Claude
+    assert one[0].five_hour_left == 12.5
+    assert one[0].week_left == 0.0
+
+    let none = parse("{\"lanes\":[{\"provider\":\"codex\",\"available\":true,\"status\":\"SURPLUS\"}]}")?
+    assert none.len() == 1u64
+    assert none[0].five_hour_left == 0.0
+    assert none[0].week_left == 0.0
+}
+
+test "windows are matched by id or by label" {
+    let by_label = parse("{\"lanes\":[{\"provider\":\"agy\",\"status\":\"SURPLUS\",\"windows\":[{\"label\":\"5h\",\"remaining_pct\":7.0},{\"label\":\"7d\",\"remaining_pct\":8.0}]}]}")?
+    assert by_label[0].five_hour_left == 7.0
+    assert by_label[0].week_left == 8.0
+
+    let by_id = parse("{\"lanes\":[{\"provider\":\"opencode-go\",\"status\":\"SURPLUS\",\"windows\":[{\"id\":\"rolling\",\"remaining_pct\":11.0},{\"id\":\"weekly\",\"remaining_pct\":22.0},{\"id\":\"monthly\",\"remaining_pct\":33.0}]}]}")?
+    assert by_id[0].five_hour_left == 11.0
+    assert by_id[0].week_left == 22.0
+}
+
+test "statuses map by prefix" {
+    let q = parse("{\"lanes\":[{\"provider\":\"zai\",\"available\":true,\"status\":\"USE NOW (EXPIRING)\"},{\"provider\":\"agy\",\"available\":true,\"status\":\"ON PACE\"},{\"provider\":\"codex\",\"available\":true,\"status\":\"STRANGE\"}]}")?
+
+    let zai = quota_test_at(q, .Zai)
+    assert zai < q.len()
+    assert q[zai].status == .UseNow
+
+    let agy = quota_test_at(q, .Agy)
+    assert agy < q.len()
+    assert q[agy].status == .OnPace
+
+    let codex = quota_test_at(q, .Codex)
+    assert codex < q.len()
+    assert q[codex].status == .Unknown
+}
+
+test "an unavailable lane is throttled" {
+    let q = parse("{\"lanes\":[{\"provider\":\"opencode-go\",\"available\":false,\"status\":\"USE NOW\",\"windows\":[{\"id\":\"rolling\",\"remaining_pct\":99.0}]}]}")?
+    assert q.len() == 1u64
+    assert q[0].status == .Throttle
+    assert q[0].five_hour_left == 99.0
+}
+
+test "zai eligibility off throttles zai only" {
+    let q = parse("{\"zai_eligible\":false,\"lanes\":[{\"provider\":\"zai\",\"available\":true,\"status\":\"USE NOW (EXPIRING)\"},{\"provider\":\"claude\",\"available\":true,\"status\":\"SURPLUS\"}]}")?
+
+    let zai = quota_test_at(q, .Zai)
+    assert zai < q.len()
+    assert q[zai].status == .Throttle
+
+    let claude = quota_test_at(q, .Claude)
+    assert claude < q.len()
+    assert q[claude].status == .Surplus
+}
+
+test "free pool becomes the free lane" {
+    let open = parse("{\"free_pool\":{\"status\":\"FREE\",\"model\":\"m\"}}")?
+    assert open.len() == 1u64
+    assert open[0].lane == .Free
+    assert open[0].status == .UseNow
+    assert open[0].model == "m"
+
+    let closed = parse("{\"free_pool\":{\"status\":\"BUFFERED\"}}")?
+    assert closed.len() == 1u64
+    assert closed[0].status == .Throttle
+    assert closed[0].model == "opencode/deepseek-v4.1-flash-free"
+}
+
+test "a lane model falls back to the lane table" {
+    let q = parse("{\"lanes\":[{\"provider\":\"zai\",\"status\":\"SURPLUS\"},{\"provider\":\"opendesign\",\"status\":\"SURPLUS\"},{\"provider\":\"claude\",\"status\":\"SURPLUS\"}]}")?
+
+    let zai = quota_test_at(q, .Zai)
+    assert zai < q.len()
+    assert q[zai].model == "zai-coding-plan/glm-5.4"
+
+    let od = quota_test_at(q, .Od)
+    assert od < q.len()
+    assert q[od].model == "opendesign/deepseek-v4.1-flash-eco"
+
+    let claude = quota_test_at(q, .Claude)
+    assert claude < q.len()
+    assert q[claude].model == "sonnet"
+}
+
+test "unknown providers are skipped and an empty document maps nothing" {
+    let q = parse("{\"lanes\":[{\"provider\":\"mystery\",\"available\":true,\"status\":\"USE NOW\"}]}")?
+    assert q.len() == 0u64
+
+    let empty = parse("{}")?
+    assert empty.len() == 0u64
+}
+
+test "malformed json fails with Bad" {
+    let caught = try { let _ = parse("{\"lanes\":[")?; false } catch { std.json.Bad { .. } => true }
+    assert caught
+
+    let not_json = try { let _ = parse("quota")?; false } catch { std.json.Bad { .. } => true }
+    assert not_json
+}

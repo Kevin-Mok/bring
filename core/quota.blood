@@ -2,4 +2,114 @@
 /// The card `quota-read` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn parse(json: str) -> Vec<LaneQuota> fails { std.json.Bad } { [] }
+/// The lane table in plans/bring.md: which quotarev provider answers for which lane.
+/// An unknown provider is not a lane we launch, so it is skipped rather than guessed.
+priv fn quota_lane(provider: str) -> Option<Lane> {
+    if provider == "claude" { return .Some(.Claude) }
+    if provider == "zai" { return .Some(.Zai) }
+    if provider == "opencode-go" { return .Some(.Go) }
+    if provider == "opendesign" { return .Some(.Od) }
+    if provider == "codex" { return .Some(.Codex) }
+    if provider == "agy" { return .Some(.Agy) }
+    .None
+}
+
+/// quotarev status words start with their level and may carry a suffix such as `(EXPIRING)`.
+priv fn quota_status(word: str) -> Status {
+    if word.starts_with("USE NOW") { return .UseNow }
+    if word.starts_with("SURPLUS") { return .Surplus }
+    if word.starts_with("ON PACE") { return .OnPace }
+    if word.starts_with("THROTTLE") { return .Throttle }
+    .Unknown
+}
+
+/// The model each lane runs, from the lane table, when quotarev does not name one.
+/// `Codex` keeps its model in quotarev itself (`codex.model`), so it has no fallback here.
+priv fn quota_table_model(lane: Lane) -> str {
+    match lane {
+        .Od => "opendesign/deepseek-v4.1-flash-eco",
+        .Codex => "",
+        .Zai => "zai-coding-plan/glm-5.4",
+        .Free => "opencode/deepseek-v4.1-flash-free",
+        .Claude => "sonnet",
+        .Agy => "gemini-helium-low",
+        .Go => "opencode-go/deepseek-v4.1-flash",
+    }
+}
+
+/// quotarev names some models at the top of the provider object, such as `codex.model`.
+priv fn quota_named_model(root: std.json.Cursor, provider: str, lane: Lane) -> str fails { std.json.Bad } {
+    if root.get_field(provider)? is .Some(obj) {
+        if obj.opt_str("model")? is .Some(name) { return name }
+    }
+    quota_table_model(lane)
+}
+
+/// Fills the two windows the lane table cares about. A lane without the window keeps 0.
+priv fn quota_windows(wins: std.json.Cursor, move q: LaneQuota) -> LaneQuota fails { std.json.Bad } {
+    let it = wins
+    while it.next_elem()? is .Some(w) {
+        let id: str = w.str_or("id", "")?
+        let label: str = w.str_or("label", "")?
+        let left: f64 = w.f64_or("remaining_pct", 0.0)?
+        if id == "five_hour" || id == "rolling" || label == "5h" {
+            q.five_hour_left = left
+        } else if id == "seven_day" || id == "weekly" || id == "rolling_7d" || id == "gemini_weekly" || label == "7d" {
+            q.week_left = left
+        }
+    }
+    q
+}
+
+pub fn parse(json: str) -> Vec<LaneQuota> fails { std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    let src: [u8] = raw.view_of()
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let out: Vec<LaneQuota> = Vec.new<LaneQuota>()
+
+    let lanes: Option<std.json.Cursor> = root.get_field("lanes")?
+    if lanes is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(el) {
+            let provider: str = el.str_or("provider", "")?
+            let .Some(lane) = quota_lane(provider) else { continue }
+
+            let raw_status: Status = quota_status(el.str_or("status", "")?)
+            let available: bool = el.bool_or("available", true)?
+            let zai_eligible: bool = root.bool_or("zai_eligible", true)?
+            let status: Status = if !available {
+                .Throttle
+            } else if lane == .Zai && !zai_eligible {
+                .Throttle
+            } else {
+                raw_status
+            }
+
+            let q: LaneQuota = LaneQuota {
+                lane: lane,
+                status: status,
+                five_hour_left: 0.0,
+                week_left: 0.0,
+                model: quota_named_model(root, provider, lane)?,
+            }
+            let wins: Option<std.json.Cursor> = el.get_field("windows")?
+            if wins is .Some(w) { q = quota_windows(w, move q)? }
+            out.push(q)
+        }
+    }
+
+    let free: Option<std.json.Cursor> = root.get_field("free_pool")?
+    if free is .Some(fp) {
+        let open: bool = fp.str_or("status", "")? == "FREE"
+        let named: Option<str> = fp.opt_str("model")?
+        out.push(LaneQuota {
+            lane: .Free,
+            status: if open { .UseNow } else { .Throttle },
+            five_hour_left: 0.0,
+            week_left: 0.0,
+            model: named ?? "opencode/deepseek-v4.1-flash-free",
+        })
+    }
+
+    out
+}
