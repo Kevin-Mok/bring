@@ -5,6 +5,245 @@ namespace bring
 /// `follow` keeps the newest line in view until the user scrolls up.
 pub struct ChatPane { chat: str = "", follow: bool = true, brains: bool = false, input: tui.TextInputState = tui.TextInputState.multiline() }
 
-pub fn chat_draw(w: ChatPane, snap: Snapshot, focused: bool, mut v: tui.View<Msg>) { () }
+priv fn chat_index(snap: Snapshot, id: str) -> Option<u64> {
+    for i in 0..snap.state.chats.len() {
+        if snap.state.chats[i].id == id { return .Some(i) }
+    }
+    .None
+}
 
-pub fn chat_key(mut w: ChatPane, snap: Snapshot, ev: terminal.Event) -> Option<Msg> { .None }
+priv fn chat_lane_name(lane: bringcore.Lane) -> str {
+    match lane {
+        .Od => "od",
+        .Codex => "codex",
+        .Zai => "zai",
+        .Free => "free",
+        .Claude => "claude",
+        .Agy => "agy",
+        .Go => "go",
+    }
+}
+
+priv fn chat_lane_at(i: u64) -> bringcore.Lane {
+    match i {
+        0u64 => .Od,
+        1u64 => .Codex,
+        2u64 => .Zai,
+        3u64 => .Free,
+        4u64 => .Claude,
+        5u64 => .Agy,
+        _ => .Go,
+    }
+}
+
+priv fn chat_digit_lane(code: u32) -> Option<bringcore.Lane> {
+    match code {
+        49u32 => .Some(.Od),
+        50u32 => .Some(.Codex),
+        51u32 => .Some(.Zai),
+        52u32 => .Some(.Free),
+        53u32 => .Some(.Claude),
+        54u32 => .Some(.Agy),
+        55u32 => .Some(.Go),
+        _ => .None,
+    }
+}
+
+priv fn chat_brain_line(brain: bringcore.Brain) -> str {
+    let effort = if brain.effort.len() == 0 { "" } else { " ${brain.effort}" }
+    "${chat_lane_name(brain.lane)} ${brain.model}$effort"
+}
+
+/// One shortened line for a tool or status event.
+priv fn chat_row_text(e: bringcore.Event) -> str {
+    match e.kind {
+        .UserSaid => "you ${e.text}",
+        .AgentText => "cto ${e.text}",
+        .AgentTool => "tool ${e.text}",
+        .TurnFailed => "! ${e.text}",
+        .TurnDone => "done",
+        _ => "",
+    }
+}
+
+/// Wrapped height of one newline-free range at `width` cells.
+priv fn chat_block_height(s: str, start: u64, end: u64, width: u64) -> u64 {
+    if start >= end { return 1u64 }
+    let lines = 0u64
+    let at = start
+    loop {
+        let b = ui.tokens.wrap_break(s, at, end, width)
+        lines += 1u64
+        if b.next >= end || b.next <= at { break }
+        at = b.next
+    }
+    lines
+}
+
+/// Full wrapped height of a turn, counting its explicit newlines separately.
+priv fn chat_text_height(s: str, width: u64) -> u64 {
+    let w = if width == 0 { 1u64 } else { width }
+    let n = s.len()
+    let lines = 0u64
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 10 {
+            lines += chat_block_height(s, start, i, w)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines += chat_block_height(s, start, n, w)
+    if lines == 0 { 1u64 } else { lines }
+}
+
+priv fn chat_draw_header(chat: bringcore.Chat, mut v: tui.View<Msg>) {
+    let title_color = v.theme().title.foreground
+    let faint = v.theme().faint
+    v.col(width: tui.Sizing.Fill, height: tui.Sizing.fixed(2u16)) { mut v =>
+        if chat.title.len() == 0 {
+            v.text("New chat", tui.TextOptions { foreground: title_color, bold: true, width: .Fill })
+        } else {
+            v.text_untrusted(chat.title, tui.TextOptions { foreground: title_color, bold: true, width: .Fill })
+        }
+        let busy = if chat.busy { "  busy" } else { "" }
+        v.text("${chat_brain_line(chat.brain)}$busy", tui.TextOptions { foreground: faint.foreground, dim: true, width: .Fill })
+    }
+}
+
+priv fn chat_draw_turns(w: ChatPane, chat: bringcore.Chat, height: u16, mut v: tui.View<Msg>) {
+    let width = v.width().to_u64()
+    let list = tui.VList.new(16u64)
+    let shown: Vec<u64> = []
+    for i in 0..chat.turns.len() {
+        let text = chat_row_text(chat.turns[i])
+        if text.len() > 0 {
+            shown.push(i)
+            let _ = list.push(chat_text_height(text, width).to_i64())
+        }
+    }
+    let vh = height.to_i64()
+    list.set_follow_tail(w.follow, vh)
+    let range = list.visible_range(vh, 0u64)
+    let top = range.first_y - range.offset_y
+    let top_cells = if top > 65535i64 { 65535u16 } else if top < 0 { 0u16 } else { top.to_u16() }
+    chat_draw_turn_rows(chat, shown, range, top_cells, mut v)
+}
+
+priv fn chat_draw_turn_rows(chat: bringcore.Chat, shown: Vec<u64>, range: tui.VisibleRange, top_cells: u16, mut v: tui.View<Msg>) {
+    let text_color = v.theme().text.foreground
+    let faint = v.theme().faint.foreground
+    v.col(width: .Fill, height: .Fill, clip: true) { mut v =>
+        if top_cells > 0u16 {
+            v.spacer(tui.Sizing.Fill, tui.Sizing.fixed(top_cells))
+        }
+        for k in range.first..range.end {
+            let e = chat.turns[shown[k]]
+            let text = chat_row_text(e)
+            let dim = e.kind == bringcore.Kind.AgentTool || e.kind == bringcore.Kind.TurnDone
+            v.text_untrusted(text, tui.TextOptions { foreground: if dim { faint } else { text_color }, dim, width: .Fill, wrap: true })
+        }
+    }
+}
+
+priv fn chat_draw_composer(w: ChatPane, focused: bool, mut v: tui.View<Msg>) {
+    let border = if focused { v.theme().border_focus } else { v.theme().border }
+    let input = w.input.clone()
+    tui.text_input_themed(mut v, "composer", mut input, "message the CTO", tui.TextInputOptions {
+        border: tui.Border.Single,
+        border_color: border,
+        height: tui.Sizing.fixed(3u16),
+        padding: tui.Insets.x(1u8),
+    })
+}
+
+priv fn chat_draw_brains(w: ChatPane, chat: bringcore.Chat, mut v: tui.View<Msg>) {
+    let overlay_bg = v.theme().overlay
+    let accent = v.theme().accent.foreground
+    let faint = v.theme().faint.foreground
+    v.overlay("brain-menu", tui.Overlay {
+        width: tui.Sizing.fixed(30u16),
+        height: tui.Sizing.fixed(13u16),
+        border: tui.Border.Single,
+        padding: tui.Insets.all(1u8),
+        background: overlay_bg,
+    }) { mut v =>
+        v.text("brain", tui.TextOptions { foreground: accent, bold: true })
+        for i in 0..7u64 {
+            let lane = chat_lane_at(i)
+            let mark = if chat.brain.lane == lane { "> " } else { "  " }
+            v.text("$mark${chat_lane_name(lane)}", tui.TextOptions { foreground: if chat.brain.lane == lane { accent } else { faint } })
+        }
+        v.text("1-7 switch   esc close", tui.TextOptions { foreground: faint, dim: true })
+    }
+}
+
+pub fn chat_draw(w: ChatPane, snap: Snapshot, focused: bool, mut v: tui.View<Msg>) {
+    let rows = v.height()
+    let body = if rows > 6u16 { rows - 6u16 } else { 1u16 }
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        match chat_index(snap, w.chat) {
+            .None => {
+                let faint = v.theme().faint.foreground
+                v.text("no chat selected", tui.TextOptions { foreground: faint, dim: true })
+            },
+            .Some(i) => {
+                let chat = snap.state.chats[i]
+                chat_draw_header(chat, mut v)
+                chat_draw_turns(w, chat, body, mut v)
+                chat_draw_composer(w, focused, mut v)
+                let faint = v.theme().faint.foreground
+                v.text("enter send  b brain  pgup/pgdn scroll", tui.TextOptions { foreground: faint, dim: true })
+                if w.brains {
+                    chat_draw_brains(w, chat, mut v)
+                }
+            },
+        }
+    }
+}
+
+pub fn chat_key(mut w: ChatPane, snap: Snapshot, ev: terminal.Event) -> Option<Msg> {
+    if ev is terminal.Event.Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        if w.brains {
+            if code == terminal.KEY_ESCAPE {
+                w.brains = false
+                return .None
+            }
+            if mods == 0u8 {
+                if chat_digit_lane(code) is Option.Some(lane) {
+                    w.brains = false
+                    return .Some(Msg.Send { cmd: Cmd.SetBrain { chat: w.chat.clone(), lane } })
+                }
+            }
+            return .None
+        }
+        if mods == 0u8 {
+            if code == terminal.KEY_PAGE_UP {
+                w.follow = false
+                return .None
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                w.follow = true
+                return .None
+            }
+            if code == 98u32 && w.input.is_empty() {
+                w.brains = true
+                return .None
+            }
+        }
+        let action = w.input.handle_key(tui.KeyEvent { code, mods, kind })
+        match action {
+            .Submit => {
+                let text = w.input.text()
+                w.input.clear()
+                if text.len() == 0 { return .None }
+                return .Some(Msg.Send { cmd: Cmd.Say { chat: w.chat.clone(), text } })
+            },
+            .Cancel => return .None,
+            _ => return .None,
+        }
+    }
+    .None
+}

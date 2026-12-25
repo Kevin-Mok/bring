@@ -1,0 +1,187 @@
+/// Tests for the chat pane: drawing, tail following, composer and brain menu.
+namespace bring
+
+priv fn chat_t_event(seq: u64, kind: bringcore.Kind, move text: str) -> bringcore.Event {
+    bringcore.Event { seq, at_ms: 0, kind, chat: "c1", text }
+}
+
+priv fn chat_t_chat(move id: str, move title: str, move turns: Vec<bringcore.Event>) -> bringcore.Chat {
+    bringcore.Chat {
+        id,
+        title,
+        brain: bringcore.Brain { lane: .Claude, model: "sonnet", effort: "low" },
+        turns,
+    }
+}
+
+priv fn chat_t_snap(move chats: Vec<bringcore.Chat>) -> Snapshot {
+    Snapshot { state: bringcore.State { chats } }
+}
+
+priv fn chat_t_one(move turns: Vec<bringcore.Event>) -> Snapshot {
+    let chats: Vec<bringcore.Chat> = [chat_t_chat("c1", "Sidebar polish", move turns)]
+    chat_t_snap(move chats)
+}
+
+priv fn chat_t_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+test "chat draws its title and brain" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1" }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("Sidebar polish")
+    assert app.contains("claude")
+    assert app.contains("sonnet")
+    assert app.contains("low")
+}
+
+test "chat draws user and agent turns" {
+    let turns: Vec<bringcore.Event> = [
+        chat_t_event(1u64, bringcore.Kind.UserSaid, "get fondly's sidebar done"),
+        chat_t_event(2u64, bringcore.Kind.AgentText, "Two tasks queued."),
+    ]
+    let snap = chat_t_one(move turns)
+    let pane = ChatPane { chat: "c1" }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("you")
+    assert app.contains("get fondly's sidebar done")
+    assert app.contains("cto")
+    assert app.contains("Two tasks queued.")
+}
+
+test "agent text with terminal escapes is drawn sanitized" {
+    let turns: Vec<bringcore.Event> = [chat_t_event(1u64, bringcore.Kind.AgentText, "evil\u{1b}[31mred")]
+    let snap = chat_t_one(move turns)
+    let pane = ChatPane { chat: "c1" }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("evil")
+    assert !app.contains("\u{1b}[31m")
+}
+
+test "chat follows the tail and scrolling up shows the start" {
+    let turns: Vec<bringcore.Event> = []
+    for i in 0..80u64 {
+        turns.push(chat_t_event(i + 1u64, bringcore.Kind.AgentText, "oldest-marker $i"))
+    }
+    let snap = chat_t_one(move turns)
+    let pane = ChatPane { chat: "c1" }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(40u16, 10u16)
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("oldest-marker 79")
+    assert !app.contains("oldest-marker 0")
+
+    let up = ChatPane { chat: "c1", follow: false }
+    let _ = app.draw() { v => chat_draw(up, snap, true, mut v) }
+    assert app.contains("oldest-marker 0")
+    assert !app.contains("oldest-marker 79")
+}
+
+test "composer shows the draft and a placeholder" {
+    let snap = chat_t_one([])
+    let empty = ChatPane { chat: "c1" }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(60u16, 12u16)
+    let _ = app.draw() { v => chat_draw(empty, snap, true, mut v) }
+    assert app.contains("message the CTO")
+
+    let pane = ChatPane { chat: "c1", input: tui.TextInputState.multiline().with_text("draft line") }
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("draft line")
+}
+
+test "brain menu lists every lane and marks the current one" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1", brains: true }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(60u16, 20u16)
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("brain")
+    assert app.contains("od")
+    assert app.contains("codex")
+    assert app.contains("zai")
+    assert app.contains("claude")
+    assert app.contains("go")
+}
+
+test "typing fills the composer and enter sends it" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1" }
+    let _ = chat_key(mut pane, snap, chat_t_key(104u32))
+    let _ = chat_key(mut pane, snap, chat_t_key(105u32))
+    assert pane.input.text() == "hi"
+
+    let sent = chat_key(mut pane, snap, chat_t_key(terminal.KEY_ENTER))
+    match sent {
+        Option.Some(Msg.Send { cmd }) => match cmd {
+            Cmd.Say { chat, text } => {
+                assert chat == "c1"
+                assert text == "hi"
+            },
+            _ => assert false,
+        },
+        Option.None => assert false,
+        _ => assert false,
+    }
+    assert pane.input.is_empty()
+}
+
+test "b opens the brain menu only when the composer is empty" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1" }
+    let _ = chat_key(mut pane, snap, chat_t_key(98u32))
+    assert pane.brains
+    assert pane.input.is_empty()
+
+    let typed = ChatPane { chat: "c1", input: tui.TextInputState.multiline().with_text("x") }
+    let _ = chat_key(mut typed, snap, chat_t_key(98u32))
+    assert !typed.brains
+    assert typed.input.text() == "xb"
+}
+
+test "a number in the brain menu switches lane" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1", brains: true }
+    let msg = chat_key(mut pane, snap, chat_t_key(50u32))
+    assert !pane.brains
+    match msg {
+        Option.Some(Msg.Send { cmd }) => match cmd {
+            Cmd.SetBrain { chat, lane } => {
+                assert chat == "c1"
+                assert lane == bringcore.Lane.Codex
+            },
+            _ => assert false,
+        },
+        Option.None => assert false,
+        _ => assert false,
+    }
+}
+
+test "escape closes the brain menu" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1", brains: true }
+    let msg = chat_key(mut pane, snap, chat_t_key(terminal.KEY_ESCAPE))
+    assert !pane.brains
+    assert msg is Option.None
+}
+
+test "page keys stop and resume following the tail" {
+    let snap = chat_t_one([])
+    let pane = ChatPane { chat: "c1" }
+    let _ = chat_key(mut pane, snap, chat_t_key(terminal.KEY_PAGE_UP))
+    assert !pane.follow
+    assert pane.input.is_empty()
+    let _ = chat_key(mut pane, snap, chat_t_key(terminal.KEY_PAGE_DOWN))
+    assert pane.follow
+}
+
+test "a missing chat draws a hint instead of failing" {
+    let chats: Vec<bringcore.Chat> = []
+    let snap = chat_t_snap(chats)
+    let pane = ChatPane { chat: "gone" }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(40u16, 10u16)
+    let _ = app.draw() { v => chat_draw(pane, snap, true, mut v) }
+    assert app.contains("no chat")
+}
