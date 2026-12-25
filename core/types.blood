@@ -19,9 +19,9 @@ pub enum Mode { Local, Pr }
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum Kind {
-    ChatMade, ChatTitled, ChatArchived, ChatRestored, NoteAdded
+    ChatMade, ChatTitled, ChatArchived, ChatRestored, ChatRead, NoteAdded
     UserSaid, AgentText, AgentTool, SessionSet, Usage, TurnDone, TurnFailed, BrainSet
-    TaskAdded, TaskStarted, TaskPassed, TaskFailed, TaskStopped, TaskMerged
+    TaskAdded, TaskStarted, TaskRequeued, TaskPassed, TaskFailed, TaskStopped, TaskMerged
     Paused, Resumed
 }
 

@@ -12,6 +12,7 @@ pub fn apply(mut s: State, e: Event) {
     else if e.kind == .ChatTitled { state_set_title(mut s, e.chat, e.text) }
     else if e.kind == .ChatArchived { state_set_archived(mut s, e.chat, true) }
     else if e.kind == .ChatRestored { state_set_archived(mut s, e.chat, false) }
+    else if e.kind == .ChatRead { state_chat_read(mut s, e.chat) }
     else if e.kind == .NoteAdded { state_add_note(mut s, e.text) }
     else if e.kind == .UserSaid { state_user_said(mut s, e) }
     else if e.kind == .AgentText { state_agent_line(mut s, e) }
@@ -23,6 +24,7 @@ pub fn apply(mut s: State, e: Event) {
     else if e.kind == .BrainSet { state_set_brain(mut s, e) }
     else if e.kind == .TaskAdded { state_task_added(mut s, e) }
     else if e.kind == .TaskStarted { state_task_started(mut s, e) }
+    else if e.kind == .TaskRequeued { state_task_requeued(mut s, e) }
     else if e.kind == .TaskPassed { state_task_result(mut s, e, .Ready) }
     else if e.kind == .TaskFailed { state_task_result(mut s, e, .Failed) }
     else if e.kind == .TaskStopped { state_task_result(mut s, e, .Stopped) }
@@ -100,6 +102,11 @@ priv fn state_set_title(mut s: State, chat: str, title: str) {
 priv fn state_set_archived(mut s: State, chat: str, on: bool) {
     let .Some(i) = state_chat_index(s, chat) else { return }
     s.chats[i].archived = on
+}
+
+priv fn state_chat_read(mut s: State, chat: str) {
+    let .Some(i) = state_chat_index(s, chat) else { return }
+    s.chats[i].unread = 0
 }
 
 priv fn state_add_note(mut s: State, text: str) {
@@ -190,8 +197,20 @@ priv fn state_task_started(mut s: State, e: Event) {
     s.tasks[i].lane = .Some(brain.lane)
 }
 
+/// Only work the daemon lost goes back to the queue. The lost run does not count as a try.
+priv fn state_task_requeued(mut s: State, e: Event) {
+    let .Some(i) = state_task_index(s, e.task) else { return }
+    let st = s.tasks[i].state
+    if st != .Running && st != .Checking { return }
+    s.tasks[i].state = .Queued
+    if s.tasks[i].tries > 0 { s.tasks[i].tries -= 1 }
+}
+
+/// A merged task stays merged, and a result that arrives after a stop is ignored.
 priv fn state_task_result(mut s: State, e: Event, to: TaskState) {
     let .Some(i) = state_task_index(s, e.task) else { return }
+    let st = s.tasks[i].state
+    if st == .Merged || st == .Stopped { return }
     s.tasks[i].state = to
     s.tasks[i].note = e.text.clone()
 }
@@ -225,8 +244,8 @@ priv fn state_lane_name(lane: Lane) -> str {
 priv fn state_brief_head(s: State, chat: str) -> str {
     let head = "bring brief\n"
     let .Some(i) = state_chat_index(s, chat) else { return head }
-    if s.chats[i].title.is_empty() { head.push("chat: (untitled)\n") }
-    else { head.push("chat: ${s.chats[i].title}\n") }
+    if s.chats[i].title.is_empty() { head.push("chat: $chat (untitled)\n") }
+    else { head.push("chat: $chat ${s.chats[i].title}\n") }
     if s.chats[i].project.is_empty() { head.push("project: all\n") }
     else { head.push("project: ${s.chats[i].project}\n") }
     head
@@ -239,13 +258,13 @@ priv fn state_note_lines(s: State) -> Vec<str> {
     out
 }
 
-/// Running and queued tasks are shared; only this chat's own results come back.
+/// Unfinished tasks are shared, so no chat repeats one. Failures go only to the chat that asked.
 priv fn state_task_lines(s: State, chat: str) -> Vec<str> {
     let out: Vec<str> = []
     for t in s.tasks {
         if t.state == .Running || t.state == .Checking { out.push(state_task_line("running", t)) }
         else if t.state == .Queued { out.push(state_task_line("queued", t)) }
-        else if t.state == .Ready && t.chat == chat { out.push(state_task_line("ready", t)) }
+        else if t.state == .Ready { out.push(state_task_line("waits for approval", t)) }
         else if t.state == .Failed && t.chat == chat { out.push(state_task_line("failed", t)) }
         else if t.state == .Stopped && t.chat == chat { out.push(state_task_line("stopped", t)) }
     }
@@ -255,5 +274,5 @@ priv fn state_task_lines(s: State, chat: str) -> Vec<str> {
 priv fn state_task_line(tag: str, t: Task) -> str {
     let lane = "no lane"
     if t.lane is .Some(l) { lane = state_lane_name(l) }
-    "- $tag: ${t.title} (${t.project}) [$lane]\n"
+    "- $tag: ${t.id} ${t.title} (${t.project}) [$lane]\n"
 }

@@ -197,12 +197,16 @@ test "stop and merge set the state" {
     let s = replay([
         state_test_chat(1, "c1", "proj"),
         state_test_event(2, .TaskAdded, "c1", "t1", std.json.encode(t)),
-        state_test_event(3, .TaskStopped, "c1", "t1", "stopped by the owner"),
+        state_test_event(3, .TaskAdded, "c1", "t2", std.json.encode(state_test_task("c1", "t2", "Two", "proj"))),
+        state_test_event(4, .TaskStopped, "c1", "t1", "stopped by the owner"),
+        state_test_event(5, .TaskPassed, "c1", "t1", "a late result"),
+        state_test_event(6, .TaskPassed, "c1", "t2", "1 file"),
+        state_test_event(7, .TaskMerged, "c1", "t2", "merged into main"),
+        state_test_event(8, .TaskFailed, "c1", "t2", "late"),
     ])
     assert s.tasks[0].state == .Stopped
     assert s.tasks[0].note == "stopped by the owner"
-    apply(mut s, state_test_event(4, .TaskMerged, "c1", "t1", "merged into main"))
-    assert s.tasks[0].state == .Merged
+    assert s.tasks[1].state == .Merged
 }
 
 test "duplicate and older events are ignored" {
@@ -297,9 +301,35 @@ test "the brief shows the queue, the running task and this chat's result" {
         state_test_event(10, .NoteAdded, "", "", "sidebar work goes first"),
     ])
     let one = brief(s, "c1")
-    assert one.contains("running: Sidebar fix")
-    assert one.contains("queued: Reload bug")
-    assert one.contains("ready: Sidebar polish")
+    assert one.contains("running: t1 Sidebar fix")
+    assert one.contains("queued: t2 Reload bug")
+    assert one.contains("waits for approval: t4 Sidebar polish")
     assert one.contains("sidebar work goes first")
-    assert one.contains("ready: Other chat work") == false
+    assert one.contains("chat: c1 ")
+    assert one.contains("waits for approval: t3 Other chat work")
+}
+
+test "reading a chat clears its unread dot" {
+    let s = replay([
+        state_test_chat(1, "c1", ""),
+        state_test_event(2, .UserSaid, "c1", "", "hi"),
+        state_test_event(3, .TurnDone, "c1", "", ""),
+    ])
+    assert s.chats[0].unread == 1
+    apply(mut s, state_test_event(4, .ChatRead, "c1", "", ""))
+    assert s.chats[0].unread == 0
+}
+
+test "only running work is requeued, and the lost run is not a try" {
+    let b = Brain { lane: .Od, model: "m", effort: "" }
+    let s = replay([
+        state_test_event(1, .TaskAdded, "c1", "t1", std.json.encode(state_test_task("c1", "t1", "One", "p"))),
+        state_test_event(2, .TaskStarted, "c1", "t1", std.json.encode(b)),
+        state_test_event(3, .TaskRequeued, "c1", "t1", ""),
+    ])
+    assert s.tasks[0].state == .Queued
+    assert s.tasks[0].tries == 0
+    apply(mut s, state_test_event(4, .TaskStopped, "c1", "t1", ""))
+    apply(mut s, state_test_event(5, .TaskRequeued, "c1", "t1", ""))
+    assert s.tasks[0].state == .Stopped
 }
