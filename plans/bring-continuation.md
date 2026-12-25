@@ -88,7 +88,7 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   `BRING_BIN="$PWD/bring" scripts/prove --port 7419`. Commit as
   `fix(bring): reach the loopback daemon`. A worker, not the orchestrator,
   writes this code.
-- [ ] **kill-restart**. The other real failure from the integrated gate. The
+- [x] **kill-restart**. The other real failure from the integrated gate. The
   proof's throwaway repo is `git init` on an unborn `master`, so
   `bringcore.unfinished` (`git rev-list --count main..HEAD`) and `main_sha`
   (`git rev-parse main`) cannot resolve `main`; the task fails after its fake
@@ -274,3 +274,22 @@ from the wrong directory. All execution checks above await fresh results.
   max 10.05ms`. `kill-restart` still fails at 1-minute load 5.57, proving it is
   not load; its card is next. An `--idle-seconds 1` shortcut read 1.0% CPU,
   which is rounding noise; the gate measures the row at 60 s.
+- kill-restart, 2026-12-25, fresh worker session. Baseline in the new checkout
+  at `6093cb1`: `scripts/prove_test.sh` 62 passed 0 failed; release build 0;
+  a proof run at 1-minute load 5.09 still failed the row, so it was not load.
+  `566b728` init'd the project as `git init -q -b main` with one empty base
+  commit and 18 setup lines that give the throwaway HOME the fake harness login
+  and config files `launch_state` binds read-only. The worker found the second
+  cause itself: after the git fix, bwrap still failed the task with
+  `Can't find source path .../.local/share/opencode/auth.json`. Orchestrator
+  review: two card files, +70/-1; no row, assertion or threshold changed; the
+  fake logins hold literal placeholder text under `$tmp/home` only, and no real
+  HOME, login or model is touched. `prove_test.sh` grew from 62 to 69 checks
+  and now observes the project's `main` HEAD, `rev-parse main`,
+  `rev-list --count main..HEAD` and all four fake files through
+  `FAKE_PROJECT_OBS`. Orchestrator rerun at 1-minute load 3.67:
+  `prove_test.sh` exit 0, `69 passed, 0 failed`; release build 0; proof exit 0
+  with `7 PASS, 0 FAIL, 0 SKIP`, including `PASS kill-restart 2 chat turn(s)
+  intact, task queued, worktree kept`. Merge and fast-forward. Open gap: the
+  60 s idle row, phone assets served by the daemon and the terminal and Pixel
+  checks remain for the rerun of the gate and daily use.
