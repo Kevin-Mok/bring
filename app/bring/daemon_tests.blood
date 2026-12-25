@@ -19,6 +19,8 @@ priv layer DaemonSourcesFake(mode: u64): DaemonSources {
         cmd
     }
 
+    fn machine() -> (f64, u64) { (0.0, 0u64) }
+
     fn quota() -> str {
         r#"{"schema_version":3,"lanes":[{"provider":"zai","available":true,"status":"USE NOW","windows":[{"id":"five_hour","remaining_pct":100}]},{"provider":"opendesign","available":true,"status":"ON PACE","model":"opendesign/deepseek-v4.1-flash-eco"}],"free_pool":{"status":"FREE","model":"opencode/deepseek-v4.1-flash-free"}}"#
     }

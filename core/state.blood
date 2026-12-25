@@ -19,8 +19,8 @@ pub fn apply(mut s: State, e: Event) {
     else if e.kind == .AgentTool { state_agent_line(mut s, e) }
     else if e.kind == .SessionSet { state_set_session(mut s, e) }
     else if e.kind == .Usage { state_set_usage(mut s, e) }
-    else if e.kind == .TurnDone { state_turn_end(mut s, e.chat) }
-    else if e.kind == .TurnFailed { state_turn_end(mut s, e.chat) }
+    else if e.kind == .TurnDone { state_turn_end(mut s, e.chat, e.text) }
+    else if e.kind == .TurnFailed { state_turn_end(mut s, e.chat, "") }
     else if e.kind == .BrainSet { state_set_brain(mut s, e) }
     else if e.kind == .TaskAdded { state_task_added(mut s, e) }
     else if e.kind == .TaskStarted { state_task_started(mut s, e) }
@@ -140,11 +140,16 @@ priv fn state_agent_line(mut s: State, e: Event) {
 }
 
 /// One finished turn is one unread message. A turn that ends when the chat was
-/// not busy counts nothing, so a repeated `TurnDone` is harmless.
-priv fn state_turn_end(mut s: State, chat: str) {
+/// not busy counts nothing, so a repeated `TurnDone` is harmless. `upto` is the last
+/// message the turn was given: after a newer one the chat stays busy, for its next turn.
+priv fn state_turn_end(mut s: State, chat: str, upto: str) {
     let .Some(i) = state_chat_index(s, chat) else { return }
     if s.chats[i].busy { s.chats[i].unread += 1 }
     s.chats[i].busy = false
+    let .Some(given) = state_u64(upto) else { return }
+    for t in s.chats[i].turns {
+        if t.kind == .UserSaid && t.seq > given { s.chats[i].busy = true }
+    }
 }
 
 priv fn state_set_session(mut s: State, e: Event) {

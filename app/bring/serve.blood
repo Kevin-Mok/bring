@@ -4,8 +4,11 @@ namespace bring
 
 /// `serve` wrote a token the owner can read.
 priv const serve_TOKEN_BYTES: u64 = 32u64
-/// The listen loop wakes at least this often, so the autopilot runs about every five seconds.
+/// How often the listen loop looks for due work.
 priv const serve_TICK_MS: u64 = 1_000u64
+/// Ten tasks, five chats, a merge, a quota poll and a launch decision, all at once.
+priv const serve_WORKERS: u64 = 18u64
+priv const serve_NAP_MS: i64 = 100i64
 
 /// Serves on 127.0.0.1:`port` until SIGINT or SIGTERM. Returns the exit code.
 pub fn serve(home: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.os.Libc } {
@@ -27,52 +30,70 @@ pub fn serve(home: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Process, st
             return 1u8
         },
     }
-    provide { std.sys.Signals.Live, std.sys.Poll.Live, std.sys.Random.Live, DaemonSourcesLive, Daemon(home.clone(), list.clone()), Api(agent.clone(), owner.clone()) } {
-        let started: u8 = try {
-            let _ = DaemonCtl.start()?
-            0u8
-        } catch {
-            CmdError.NotFound { .. } | CmdError.Invalid { .. } => 1u8,
-        }
-        if started != 0u8 { return 1u8 }
+    provide { std.sys.Signals.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks, DaemonSourcesLive, Daemon(home.clone(), list.clone()), Api(agent.clone(), owner.clone()) } {
+        // The port comes first: a second daemon must not touch the first one's log.
         let listener: std.os.Fd = try {
             http.listen(port)?
         } catch {
             std.sys.IoError { .. } => {
-                std.os.eprint("bring serve: 127.0.0.1:$port is taken\n") ?? ()
-                return 1u8
-            },
-        }
-        let watcher: std.sys.SignalWatcher = try {
-            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-        } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Net.close(move listener) ?? ()
+                std.os.eprint("bring serve: port $port is taken; is bring already running?\n") ?? ()
                 return 1u8
             },
         }
         defer std.sys.Net.close(move listener) ?? ()
-        defer std.sys.SignalWatcher.close(watcher) ?? ()
-        let code: u8 = try {
-            http.serve_on_signals(listener, watcher, http.ServeOptions {
-                tick_ms: std.Option.Some(serve_TICK_MS)
-            }, |ms: u64| -> http.TickAction {
-                let _ = DaemonCtl.tick(ms.to_i64())
-                http.TickAction.Continue
-            })?
-            0u8
+        let refused: str = try {
+            let _ = DaemonCtl.start()?
+            ""
         } catch {
-            std.sys.IoError { .. } => {
-                std.os.eprint("bring serve: the listener failed\n") ?? ()
-                1u8
-            },
-            _ => {
-                std.os.eprint("bring serve: the routes did not compile\n") ?? ()
-                1u8
-            },
+            CmdError.NotFound { what } => what.clone(),
+            CmdError.Invalid { why } => why.clone(),
         }
-        DaemonCtl.stop_all()
-        code
+        if !refused.is_empty() {
+            std.os.eprint("bring serve: $refused\n") ?? ()
+            return 1u8
+        }
+        let watcher: std.sys.SignalWatcher = try {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        defer std.sys.SignalWatcher.close(watcher) ?? ()
+        scope {
+            let pool = fork { std.tasks.par_for<u64>(Vec.from_fn(serve_WORKERS, |i: u64| -> u64 { i }), |i: u64| { serve_work() }) }
+            let code: u8 = serve_listen(listener, watcher)
+            DaemonCtl.close()
+            std.tasks.Task.join_ok(move pool)
+            code
+        }
+    }
+}
+
+/// One worker thread: runs jobs until the daemon closes.
+priv fn serve_work() needs { DaemonCtl, std.sys.Clock } {
+    while !DaemonCtl.closing() {
+        if !DaemonCtl.work() { std.sys.Clock.sleep(std.time.millis(serve_NAP_MS)) }
+    }
+}
+
+/// Answers requests until SIGINT or SIGTERM.
+priv fn serve_listen(listener: std.os.Fd, watcher: std.sys.SignalWatcher) -> u8 needs { http.App, DaemonCtl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    try {
+        http.serve_on_signals(listener, watcher, http.ServeOptions {
+            tick_ms: std.Option.Some(serve_TICK_MS)
+        }, |ms: u64| -> http.TickAction {
+            DaemonCtl.tick(daemon_now_ms())
+            http.TickAction.Continue
+        })?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.os.eprint("bring serve: the listener failed\n") ?? ()
+            1u8
+        },
+        _ => {
+            std.os.eprint("bring serve: the routes did not compile\n") ?? ()
+            1u8
+        },
     }
 }
 
@@ -176,7 +197,7 @@ priv layer DaemonSourcesLive: DaemonSources needs { std.sys.Fs, std.sys.Process,
     }
 
     fn check(check: str, cwd: str, git_dir: str, home: str) -> std.sys.Command {
-        daemon_check_command(check, cwd, git_dir, home)
+        bringcore.check_command(check, cwd, git_dir, home)
     }
 
     fn quota() -> str {
@@ -193,38 +214,15 @@ priv layer DaemonSourcesLive: DaemonSources needs { std.sys.Fs, std.sys.Process,
             .Err(_) => "",
         }
     }
-}
 
-/// A check runs with the whole disk read-only, its worktree writable, and the owner's secrets covered.
-priv fn daemon_check_command(check: str, cwd: str, git_dir: str, home: str) -> std.sys.Command {
-    let cmd: std.sys.Command = std.sys.command("bwrap")
-    for arg in ["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run/user"] {
-        std.sys.arg(mut cmd, arg)
+    fn machine() -> (f64, u64) {
+        let text: str = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        // An unreadable load counts as a full machine.
+        let load: f64 = std.num.parse_f64(text[0..(text.find(" ") ?? 0u64)]) ?? 1000.0
+        let cmd: std.sys.Command = std.sys.command("pgrep")
+        for arg in ["-fc", "^opencode run -m opendesign/"] { std.sys.arg(mut cmd, arg) }
+        let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        let count: u64 = if out is .Some(o) { std.text.parse_u64(o.stdout.trim()) ?? 0u64 } else { 0u64 }
+        (load, count)
     }
-    std.sys.arg(mut cmd, "--ro-bind-try")
-    std.sys.arg(mut cmd, "/dev/null")
-    std.sys.arg(mut cmd, "/run/docker.sock")
-    std.sys.arg(mut cmd, "--ro-bind-try")
-    std.sys.arg(mut cmd, "/dev/null")
-    std.sys.arg(mut cmd, std.path.join(home.clone(), ".ssh"))
-    std.sys.arg(mut cmd, "--ro-bind-try")
-    std.sys.arg(mut cmd, "/dev/null")
-    std.sys.arg(mut cmd, std.path.join(home.clone(), ".config/gh"))
-    std.sys.arg(mut cmd, "--ro-bind-try")
-    std.sys.arg(mut cmd, "/dev/null")
-    std.sys.arg(mut cmd, std.path.join(daemon_state_dir(home.clone()), "owner"))
-    // The worktree and the shared .git objects are the only writable paths.
-    std.sys.arg(mut cmd, "--bind")
-    std.sys.arg(mut cmd, cwd.clone())
-    std.sys.arg(mut cmd, cwd.clone())
-    std.sys.arg(mut cmd, "--bind")
-    std.sys.arg(mut cmd, git_dir.clone())
-    std.sys.arg(mut cmd, git_dir.clone())
-    std.sys.arg(mut cmd, "--chdir")
-    std.sys.arg(mut cmd, cwd.clone())
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, "sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, check.clone())
-    cmd
 }

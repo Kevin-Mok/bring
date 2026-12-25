@@ -104,11 +104,12 @@ priv fn launch_agent(mut cmd: std.sys.Command, b: Brain, prompt: str, session: s
         // Od, Zai, Free and Go all run the opencode CLI.
         std.sys.arg(mut cmd, "opencode")
         std.sys.arg(mut cmd, "run")
+        // First, because every session on this machine counts eco workers by `opencode run -m opendesign/`.
+        launch_two(mut cmd, "-m", launch_model_of(b))
         std.sys.arg(mut cmd, "--standalone")
         std.sys.arg(mut cmd, "--archived")
         std.sys.arg(mut cmd, "--auto")
         launch_two(mut cmd, "--format", "json")
-        launch_two(mut cmd, "-m", launch_model_of(b))
         if !fresh {
             launch_two(mut cmd, "--session", session)
         }
@@ -126,6 +127,21 @@ priv fn launch_model_of(b: Brain) -> str {
 }
 
 pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
+    let cmd: std.sys.Command = launch_box(b, cwd, git_dir, home, worker)
+    launch_agent(mut cmd, b, prompt, session)
+    cmd
+}
+
+/// A task's check in the worker's sandbox, without any login: the agent wrote the code it runs.
+pub fn check_command(check: str, cwd: str, git_dir: str, home: str) -> std.sys.Command {
+    let cmd: std.sys.Command = launch_box(Brain { lane: .Agy, model: "" }, cwd, git_dir, home, true)
+    for arg in ["sh", "-c", "exec 2>&1; eval \"$1\"", "sh"] { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, check)
+    cmd
+}
+
+/// The sandbox up to the program it runs.
+priv fn launch_box(b: Brain, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
     let cmd: std.sys.Command = std.sys.command("bwrap")
     std.sys.arg(mut cmd, "--die-with-parent")
     // Background jobs die with the turn, and an agent cannot see or stop other processes.
@@ -173,7 +189,5 @@ pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
     }
-
-    launch_agent(mut cmd, b, prompt, session)
     cmd
 }

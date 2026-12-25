@@ -30,6 +30,7 @@ pub struct Brain { lane: Lane, model: str, effort: str = "" }
 
 /// One line of the log. `ChatMade.text` is the project. `TaskAdded.text` is a `Task` as JSON.
 /// `BrainSet.text` is a `Brain` as JSON. `Usage.text` is the context token count.
+/// `TurnDone.text` is the number of the last message the turn was given.
 /// `TaskStarted.text` is a `Brain` as JSON. `TaskPassed.text` is the diff summary. `TaskFailed.text` is the reason.
 @derive(Eq, Show, std.Json)
 pub struct Event { seq: u64, at_ms: i64, kind: Kind, chat: str = "", task: str = "", text: str = "" }

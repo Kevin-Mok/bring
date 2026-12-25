@@ -1,0 +1,385 @@
+/// The daemon's slow side: agent turns, checks, merges, quota polls and launches. Each job runs
+/// on a worker thread and holds the lock only to read or change the state.
+namespace bring
+
+priv const work_PLANNING: str = "Planning"
+/// A chat's next turn starts a fresh session when its context grows past this.
+priv const work_CONTEXT_MAX: u64 = 50_000u64
+priv const work_CHECK_NS: u64 = 600_000_000_000u64
+priv const work_POLL_NS: u64 = 100_000_000u64
+/// How much of a failed check's output the retry sees.
+priv const work_NOTE_MAX: u64 = 4_000u64
+
+/// What one chat turn needs, read under one lock.
+priv struct WorkTurn { brain: bringcore.Brain, session: str, prompt: str, cwd: str, upto: u64 }
+
+/// Takes the first job that may start and runs it to its end.
+priv fn work_one(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, DaemonSources } {
+    let next: Option<DaemonJob> = std.sync.Shared.with_mutex<DaemonState, Option<DaemonJob>>(st, |mut d: DaemonState| -> Option<DaemonJob> { work_take(mut d) })
+    let .Some(job) = next else { return false }
+    match job {
+        .Chat { chat } => work_chat(st, dir, home, chat),
+        .Task { task, brain } => work_task(st, dir, home, task, brain),
+        .Approve { task, project } => work_merge(st, dir, home, task, project),
+        .Engine => work_launch(st, dir),
+        .Quota => work_quota(st),
+    }
+    true
+}
+
+/// Git allows one change at a time in a checkout, so a project merges one task at a time.
+priv fn work_take(mut d: DaemonState) -> Option<DaemonJob> {
+    if d.closing { return .None }
+    for i in 0..d.jobs.len() {
+        let ready: bool = match d.jobs[i] {
+            .Chat { .. } => d.chats_running < daemon_CHATS,
+            .Approve { project, .. } => !d.landing.contains(project),
+            _ => true,
+        }
+        if !ready { continue }
+        let job: DaemonJob = d.jobs[i].clone()
+        let _ = (try d.jobs.remove(i))
+        match job {
+            .Chat { .. } => d.chats_running += 1u64,
+            .Approve { project, .. } => d.landing.push(project.clone()),
+            _ => (),
+        }
+        return .Some(job)
+    }
+    .None
+}
+
+/// Polls quotarev. A failed poll keeps the old numbers, whose age then stops new launches.
+priv fn work_quota(st: std.sync.Shared<std.sync.Mutex<DaemonState>>) needs { std.sys.Clock, DaemonSources } {
+    let q: Vec<bringcore.LaneQuota> = try { bringcore.parse(DaemonSources.quota())? } catch { std.json.Bad { .. } => return }
+    if q.is_empty() { return }
+    let now: i64 = daemon_now_ms()
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        d.lanes = q.clone()
+        d.quota_ms = now
+    })
+}
+
+/// Decides what to start. The decision and its `TaskStarted` share one lock, so nothing starts twice.
+priv fn work_launch(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str) needs { std.sys.Fs, std.sys.Clock, DaemonSources } {
+    let (load, eco): (f64, u64) = DaemonSources.machine()
+    let now: i64 = daemon_now_ms()
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        let ours: u64 = work_lanes(d.state).filter { l => l == .Od }.len()
+        let outside: u64 = if eco > ours { eco - ours } else { 0u64 }
+        let q: Vec<bringcore.LaneQuota> = with_rests(d.lanes, d.rests, now)
+        // Chats come first on the lanes that take one job.
+        for id in d.turning {
+            let .Some(c) = daemon_chat_at(d.state, id) else { continue }
+            let lane: bringcore.Lane = d.state.chats[c].brain.lane
+            if lane != .Claude && lane != .Zai { continue }
+            for i in 0..q.len() {
+                if q[i].lane == lane { q[i].status = .Throttle }
+            }
+        }
+        let age: i64 = now - d.quota_ms
+        for act in bringcore.next(d.state, q, outside, load, age, now, d.last_ask_ms) {
+            match act {
+                .TimeOut { task } => daemon_try_put(mut d, dir, .TaskFailed, "", task, "no result after 45 minutes", now),
+                .Launch { task, brain } => {
+                    daemon_try_put(mut d, dir, .TaskStarted, "", task, std.json.encode(brain), now)
+                    if work_running(d.state, task) { d.jobs.push(.Task { task: task.clone(), brain: brain.clone() }) }
+                },
+                .AskForWork { slots } => {
+                    let prompt: str = plan_prompt(d.state, d.projects, slots)
+                    if prompt.is_empty() { continue }
+                    let .Some(brain) = bringcore.pick(q, work_lanes(d.state), outside, load, age) else { continue }
+                    d.last_ask_ms = now
+                    let made: Option<str> = try { .Some(daemon_new_chat(mut d, dir, "", prompt, .Some(brain), now)?) } catch {
+                        CmdError.NotFound { .. } | CmdError.Invalid { .. } => .None,
+                    }
+                    let .Some(chat) = made else { continue }
+                    d.planning.push(chat.clone())
+                    daemon_try_put(mut d, dir, .ChatTitled, chat, "", work_PLANNING, now)
+                },
+            }
+        }
+    })
+}
+
+/// The lanes of the running tasks.
+priv fn work_lanes(s: bringcore.State) -> Vec<bringcore.Lane> {
+    let out: Vec<bringcore.Lane> = []
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].state != .Running { continue }
+        if s.tasks[i].lane is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+priv fn work_running(s: bringcore.State, task: str) -> bool {
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].id == task { return s.tasks[i].state == .Running }
+    }
+    false
+}
+
+/// True when a turn should end: the daemon is closing, or its task was stopped or timed out.
+priv fn work_over(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, task: str) -> bool {
+    std.sync.Shared.with_mutex<DaemonState, bool>(st, |mut d: DaemonState| -> bool { d.closing || (!task.is_empty() && !work_running(d.state, task)) })
+}
+
+/// Fifteen minutes off for a lane that cannot take work.
+priv fn work_rest(mut d: DaemonState, lane: bringcore.Lane, now: i64) {
+    let kept: Vec<(bringcore.Lane, i64)> = d.rests.filter { r => r.0 != lane }
+    kept.push((lane, now + daemon_REST_MS))
+    d.rests = kept
+}
+
+/// Runs one agent turn while writing what it says into `chat`, or nowhere for a worker.
+/// Returns an empty string when it finished, else why not.
+priv fn work_turn(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, chat: str, task: str, lane: bringcore.Lane, cmd: std.sys.Command) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
+    let why: str = scope {
+        let turn = fork { run_turn(if chat.is_empty() { task } else { chat }, lane, cmd, stop, ch) }
+        let end: str = loop {
+            if work_over(st, task) { stop.store(true, std.sync.Ordering.SeqCst) }
+            let .Ok(said) = std.sync.Channel.recv_timeout<Said>(ch, work_POLL_NS) else { continue }
+            match said.out {
+                .Done => break "",
+                .Failed(text) => break if text.is_empty() { "the agent failed" } else { text.clone() },
+                .Session(id) => work_say(st, dir, .SessionSet, chat, id),
+                .Text(text) => work_say(st, dir, .AgentText, chat, text),
+                .Tool(text) => work_say(st, dir, .AgentTool, chat, text),
+                .Usage(n) => work_say(st, dir, .Usage, chat, "$n"),
+            }
+        }
+        std.tasks.Task.join_ok(move turn)
+        end
+    }
+    std.sync.Channel.release<Said>(move ch)
+    why
+}
+
+priv fn work_say(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, kind: bringcore.Kind, chat: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    if chat.is_empty() { return }
+    let now: i64 = daemon_now_ms()
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| { daemon_try_put(mut d, dir, kind, chat, "", text, now) })
+}
+
+/// Refreshes the agents' login copies. Returns why the lane cannot start, or an empty string.
+priv fn work_prepare(brain: bringcore.Brain, home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        bringcore.prepare(brain, home, daemon_now_ms())?
+        ""
+    } catch {
+        bringcore.Refused { why } => why.clone(),
+    }
+}
+
+priv fn work_chat(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, home: str, chat: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, DaemonSources } {
+    let now: i64 = daemon_now_ms()
+    let found: Option<WorkTurn> = std.sync.Shared.with_mutex<DaemonState, Option<WorkTurn>>(st, |mut d: DaemonState| -> Option<WorkTurn> { work_chat_turn(d, dir, chat, now) })
+    let .Some(t) = found else {
+        std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| { work_chat_free(mut d, chat) })
+        return
+    }
+    let why: str = work_prepare(t.brain, home)
+    let ready: bool = why.is_empty()
+    if ready { why = work_turn(st, dir, chat, "", t.brain.lane, DaemonSources.command(t.brain, t.prompt, t.session, t.cwd, "", home, false)) }
+    let end: i64 = daemon_now_ms()
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        // A closing daemon leaves the chat busy; the next start says that it was cut off.
+        if d.closing { return }
+        if !ready || rate_limited(why) { work_rest(mut d, t.brain.lane, end) }
+        if daemon_chat_at(d.state, chat) is .Some(i) {
+            let brain: bringcore.Brain = d.state.chats[i].brain.clone()
+            // A session that failed, grew long or belongs to another brain is not resumed.
+            if !why.is_empty() || d.state.chats[i].context_tokens > work_CONTEXT_MAX || brain != t.brain {
+                daemon_try_put(mut d, dir, .BrainSet, chat, "", std.json.encode(brain), end)
+            }
+        }
+        if !why.is_empty() {
+            daemon_try_put(mut d, dir, .TurnFailed, chat, "", why, end)
+        } else {
+            daemon_try_put(mut d, dir, .TurnDone, chat, "", "${t.upto}", end)
+            let kept: Vec<(str, u64)> = d.given.filter { g => g.0 != chat }
+            kept.push((chat.clone(), t.upto))
+            d.given = kept
+        }
+        let again: bool = why.is_empty() && work_last_said(d.state, chat) > t.upto
+        work_chat_free(mut d, chat)
+        if again { daemon_queue_chat(mut d, chat) }
+        else if d.planning.contains(chat) {
+            daemon_try_put(mut d, dir, .ChatArchived, chat, "", "", end)
+            d.planning = d.planning.filter { p => p != chat }
+        }
+    })
+}
+
+/// A project's chat works in that project's folder, read-only, so its agent finds `AGENTS.md`.
+priv fn work_chat_turn(d: DaemonState, dir: str, chat: str, now: i64) -> Option<WorkTurn> {
+    let .Some(i) = daemon_chat_at(d.state, chat) else { return .None }
+    let since: u64 = 0u64
+    for g in d.given {
+        if g.0 == chat { since = g.1 }
+    }
+    let c: bringcore.Chat = d.state.chats[i].clone()
+    let cwd: str = dir.clone()
+    for p in d.projects {
+        if p.name == c.project { cwd = p.path.clone() }
+    }
+    let rules: str = if c.project.is_empty() { daemon_CTO_RULES } else { "$daemon_LEAD_RULES\n$daemon_CTO_RULES" }
+    .Some(WorkTurn {
+        brain: c.brain.clone()
+        session: c.session.clone()
+        prompt: chat_prompt(d.state, with_rests(d.lanes, d.rests, now), chat, rules, since)
+        cwd: cwd
+        upto: work_last_said(d.state, chat)
+    })
+}
+
+/// The number of the newest message from the owner.
+priv fn work_last_said(s: bringcore.State, chat: str) -> u64 {
+    let .Some(i) = daemon_chat_at(s, chat) else { return 0u64 }
+    let last: u64 = 0u64
+    for t in s.chats[i].turns {
+        if t.kind == .UserSaid { last = t.seq }
+    }
+    last
+}
+
+priv fn work_chat_free(mut d: DaemonState, chat: str) {
+    d.turning = d.turning.filter { c => c != chat }
+    if d.chats_running > 0u64 { d.chats_running -= 1u64 }
+}
+
+/// Records how a worker ended. A task that was stopped or timed out keeps that result.
+priv fn work_end(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, task: str, kind: bringcore.Kind, text: str, rest: Option<bringcore.Lane>) needs { std.sys.Fs, std.sys.Clock } {
+    let now: i64 = daemon_now_ms()
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        if d.closing { return }
+        if rest is .Some(lane) { work_rest(mut d, lane, now) }
+        if work_running(d.state, task) { daemon_try_put(mut d, dir, kind, "", task, text, now) }
+    })
+}
+
+/// One worker turn and its check, and once more when the work was not right.
+priv fn work_task(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, home: str, task: str, brain: bringcore.Brain) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, DaemonSources } {
+    let found: Option<(bringcore.Task, bringcore.Project)> = std.sync.Shared.with_mutex<DaemonState, Option<(bringcore.Task, bringcore.Project)>>(st, |mut d: DaemonState| -> Option<(bringcore.Task, bringcore.Project)> {
+        try {
+            let t: bringcore.Task = daemon_task(d, task)?
+            let p: bringcore.Project = daemon_project(d, t.project)?
+            .Some((t, p))
+        } catch { CmdError.NotFound { .. } | CmdError.Invalid { .. } => .None }
+    })
+    let .Some((t, p)) = found else {
+        work_end(st, dir, task, .TaskFailed, "its project is no longer registered", .None)
+        return
+    }
+    if !work_prepare(brain, home).is_empty() {
+        work_end(st, dir, task, .TaskRequeued, "", .Some(brain.lane))
+        return
+    }
+    let tree: str = try { bringcore.add(p.path, task, std.path.join(dir, "worktrees"))? } catch {
+        bringcore.Refused { why } => {
+            work_end(st, dir, task, .TaskFailed, why, .None)
+            return
+        },
+    }
+    let git: str = std.path.join(p.path, ".git")
+    let failure: str = ""
+    for attempt in 0..2 {
+        if attempt > 0 { work_end(st, dir, task, .TaskStarted, std.json.encode(brain), .None) }
+        let why: str = work_turn(st, dir, "", task, brain.lane, DaemonSources.command(brain, worker_prompt(t, daemon_WORKER_RULES, failure), "", tree, git, home, true))
+        if work_over(st, task) { return }
+        if rate_limited(why) {
+            work_end(st, dir, task, .TaskRequeued, "", .Some(brain.lane))
+            return
+        }
+        if !why.is_empty() {
+            work_end(st, dir, task, .TaskFailed, why, .None)
+            return
+        }
+        failure = work_verdict(st, t, tree, DaemonSources.check(t.check, tree, git, home))
+        if work_over(st, task) { return }
+        if failure.is_empty() {
+            work_ready(st, dir, t, p, tree)
+            return
+        }
+    }
+    work_end(st, dir, task, .TaskFailed, failure, .None)
+}
+
+/// Why the work is not right yet, or an empty string.
+priv fn work_verdict(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, t: bringcore.Task, tree: str, check: std.sys.Command) -> str needs { std.sys.Process, std.sys.Clock } {
+    let state: str = try { bringcore.unfinished(tree)? } catch { bringcore.Refused { why } => why.clone() }
+    if !state.is_empty() { return state }
+    work_check(st, t.id, check)
+}
+
+/// Runs a check for at most ten minutes. Returns an empty string on exit 0, else its last output.
+priv fn work_check(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, task: str, cmd: std.sys.Command) -> str needs { std.sys.Process, std.sys.Clock } {
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => return "cannot run the check",
+    }
+    child.close_stdin()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + work_CHECK_NS
+    let status: Option<std.sys.Exit> = .None
+    let late: bool = false
+    loop {
+        let n: u64 = try { child.read_stdout_within(mut out, work_POLL_NS)? } catch { std.sys.IoError { .. } => 0u64 }
+        if out.len() > 4u64 * work_NOTE_MAX { out.consume(out.len() - 2u64 * work_NOTE_MAX) }
+        if n > 0u64 { continue }
+        if status.is_some() { break }
+        // One more read follows the exit, for what it printed last.
+        status = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        late = std.sys.Clock.now() > deadline
+        if late || work_over(st, task) { break }
+        // A child that closed its output but still runs would make this loop spin.
+        if status.is_none() { std.sys.Clock.sleep(std.time.millis(20i64)) }
+    }
+    child.abort()
+    if status is .Some(.Code { code: 0u8 }) { return "" }
+    let text: str = std.bytes.Bytes.into_str_lossy(move out).trim()
+    let from: u64 = if text.len() > work_NOTE_MAX { text.floor_char_boundary(text.len() - work_NOTE_MAX) } else { 0u64 }
+    let head: str = if late { "the check took more than 10 minutes" } else { "the check failed" }
+    "$head: ${work_or(text[from..text.len()].clone(), "no output")}"
+}
+
+priv fn work_or(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+/// Work that passed its check: propose it, then wait for the owner unless the project merges alone.
+priv fn work_ready(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, t: bringcore.Task, p: bringcore.Project, tree: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let note: str = try { bringcore.diff_stat(tree)? } catch { bringcore.Refused { why } => "no diff summary: $why" }
+    let link: str = try { propose(p, t, tree)? } catch { bringcore.Refused { why } => "no pull request: $why" }
+    if !link.is_empty() { note = "$link\n$note" }
+    work_end(st, dir, t.id, .TaskPassed, note, .None)
+    if p.merge != .Auto { return }
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        let ready: bool = try { daemon_task(d, t.id)?.state == .Ready } catch { CmdError.NotFound { .. } | CmdError.Invalid { .. } => false }
+        if ready { daemon_queue_merge(mut d, t) }
+    })
+}
+
+/// Merges an approved task. A refusal leaves it ready, with the reason on top of its note.
+priv fn work_merge(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, home: str, task: str, project: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found: Option<(bringcore.Task, bringcore.Project)> = std.sync.Shared.with_mutex<DaemonState, Option<(bringcore.Task, bringcore.Project)>>(st, |mut d: DaemonState| -> Option<(bringcore.Task, bringcore.Project)> {
+        try { .Some((daemon_task(d, task)?, daemon_project(d, project)?)) } catch { CmdError.NotFound { .. } | CmdError.Invalid { .. } => .None }
+    })
+    let done: std.Result<str, bringcore.Refused> = match found {
+        .Some((t, p)) => try { deliver(p, t, std.path.join(std.path.join(dir, "worktrees"), task))? },
+        .None => .Err(bringcore.Refused { why: "its project is no longer registered" }),
+    }
+    let now: i64 = daemon_now_ms()
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        match done {
+            .Ok(line) => daemon_try_put(mut d, dir, .TaskMerged, "", task, line, now),
+            .Err(r) => {
+                let old: str = if found is .Some((t, _)) { t.note.clone() } else { "" }
+                if old.starts_with("Not merged: ") { old = old[(old.find("\n") ?? old.len())..old.len()].trim() }
+                let why: str = r.why.replace("\n", " ")
+                daemon_try_put(mut d, dir, .TaskPassed, "", task, "Not merged: $why\n$old", now)
+            },
+        }
+        d.landing = d.landing.filter { x => x != project }
+        d.approving = d.approving.filter { x => x != task }
+    })
+}
