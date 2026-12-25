@@ -104,7 +104,7 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   and delivery", plus `node --test web/page_test.mjs` and `scripts/phone_test.sh`.
   `scripts/prove` must show 7 PASS, no FAIL and no SKIP. Rerun once when the machine was
   busy. A real failure becomes one worker card named after the failing row.
-- [ ] **terminal-check**. Orchestrator only: the release binary in tmux at 160, 90 and
+- [x] **terminal-check**. Orchestrator only: the release binary in tmux at 160, 90 and
   50 columns, with a throwaway HOME and port 7419. The layout adapts at each width. After
   quitting, `stty -a` shows `icanon` and `echo`. Record what each width showed.
 
@@ -310,3 +310,36 @@ from the wrong directory. All execution checks above await fresh results.
   `icon.svg`, while `/v1/state` without a token answered 401; that daemon and
   its temporary folders were stopped and removed. Open: the terminal check at
   three widths, the Pixel 9 physical check, and daily use as a whole.
+- terminal-check, 2026-12-25, on main `525d9dc` (product code unchanged since
+  the gate's `a14ae0a`). Release build exit 0 (`blood build app/bring --release
+  -o bring`). tmux 3.4 on a private socket `bring-check`, 45 rows, a throwaway
+  HOME and a daemon on 7419. At 160 columns the pane showed `SIDEBAR` with
+  `RECENTS` and `TASKS`, the `CHAT` column and a `LANES` panel with `INBOX 0`;
+  empty states read `no chats`, `no tasks` and `no lane data`. At 90 columns the
+  `LANES` panel was gone, leaving `SIDEBAR` and `CHAT`. At 50 columns only the
+  `SIDEBAR` pane remained, with `RECENTS`, `Archived 0` and `TASKS`. Pressing
+  `q` returned the shell prompt in the pane, and `stty -a` then showed
+  `isig icanon iexten echo echoe echok -echonl`, so `icanon` and `echo` were
+  restored. Cleanup: the tmux server was killed, the daemon stopped, port 7419
+  is free and the throwaway HOME is gone.
+
+## Stop, 2026-12-25
+
+Every ordered card above is ticked and the integrated gate passed. The one
+remaining delivery requirement is physical: Pixel 9 over mobile data, plus
+Kevin's daily-use checkpoint. The orchestrator stops here and starts no Pool C,
+Discord routing or Firstmate retirement work.
+
+Exact next action for Kevin, in this order:
+
+1. `scripts/install --start` to install the release binary at `~/.local/bin/bring`
+   and start the user service.
+2. `scripts/phone` to print the tailnet link for port 8443.
+3. Open that link on the Pixel 9 over mobile data: install it to the home
+   screen, open three chats, and approve a sandbox task that passed its check.
+   The three terminal widths and their `stty` restoration are already recorded
+   above.
+
+Then Pool C waits for Kevin's verdict on that checkpoint. If he wants the queue
+resumed, the next card is Pool C's `gui-window` / `gui-web` or `phone-page`
+follow-up, then `discord-route`, then `firstmate-retire`.
