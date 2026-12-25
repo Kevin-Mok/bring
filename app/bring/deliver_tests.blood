@@ -318,3 +318,66 @@ test "deliver_pr_refuses_a_protected_merge" {
         assert why.contains("protected")
     }
 }
+
+/// Adds a commit to the remote's `main` that `repo` has not fetched.
+priv fn deliver_t_ahead(base: str, bare: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let other: str = "${base}/other"
+    let _ = deliver_t_git(base, ["clone", "-q", "-b", "main", bare.clone(), other.clone()])?
+    std.sys.write_text("${other}/b.txt", "theirs\n")?
+    let _ = deliver_t_git(other, ["add", "-A"])?
+    let _ = deliver_t_git(other, ["commit", "-q", "-m", "theirs"])?
+    let _ = deliver_t_git(other, ["push", "-q", "origin", "main"])?
+}
+
+test "deliver_local_takes_in_newer_remote_work_first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-ahead")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        deliver_t_ahead(base, bare)?
+        let line: str = deliver(deliver_t_project(repo, .Local), deliver_t_task("c1"), tree)?
+        assert line.contains("pushed")
+        assert std.sys.Fs.read_text("${repo}/b.txt")? == "theirs\n"
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "two\n"
+    }
+}
+
+test "deliver_local_refuses_a_diverged_main_untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-diverged")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        deliver_t_ahead(base, bare)?
+        let _ = deliver_t_git(repo, ["commit", "-q", "--allow-empty", "-m", "mine"])?
+        let before: str = deliver_t_git(repo, ["rev-parse", "main"])?.stdout
+        let refused: bool = try {
+            let _ = deliver(deliver_t_project(repo, .Local), deliver_t_task("c1"), tree)?
+            false
+        } catch {
+            bringcore.Refused { .. } => true
+        }
+        assert refused
+        assert deliver_t_git(repo, ["rev-parse", "main"])?.stdout == before
+    }
+}
+
+test "deliver_pr_brings_local_main_up_to_date" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, DeliverGhProc(0u64) } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-deliver-prsync")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = deliver_t_repo(base, "one\n")?
+        let bare: str = deliver_t_origin(base, repo)?
+        let tree: str = deliver_t_tree(repo, base, "c1", "two\n")?
+        deliver_t_ahead(base, bare)?
+        let line: str = deliver(deliver_t_project(repo, .Pr), deliver_t_task("c1"), tree)?
+        assert line.contains("worktree kept")
+        assert std.sys.Fs.read_text("${repo}/b.txt")? == "theirs\n"
+    }
+}

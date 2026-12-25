@@ -66,6 +66,17 @@ priv fn deliver_push(repo: str, remote: str, refspec: str) needs { std.sys.Proce
     if !deliver_ok(output) { fail bringcore.Refused { why: deliver_reason(output, "push failed") } }
 }
 
+/// Brings local `main` up to the remote's. Refuses, changing nothing, when the two have diverged
+/// or another branch is checked out.
+priv fn deliver_sync(repo: str, remote: str) needs { std.sys.Process } fails { bringcore.Refused } {
+    let head: str = deliver_git_ok(repo, ["symbolic-ref", "--short", "HEAD"])?.stdout.trim()
+    if head != "main" { fail bringcore.Refused { why: "checkout is on $head, not main" } }
+    let _ = deliver_git_ok(repo, ["fetch", "--quiet", remote.clone()])?
+    let known: str = deliver_git_ok(repo, ["for-each-ref", "refs/remotes/$remote/main"])?.stdout
+    if known.trim().is_empty() { return }
+    let _ = deliver_git_ok(repo, ["merge", "--ff-only", "refs/remotes/$remote/main"])?
+}
+
 /// One `gh` call inside `repo`.
 priv fn deliver_gh(repo: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { bringcore.Refused } {
     let cmd: std.sys.Command = std.sys.command("gh")
@@ -111,20 +122,25 @@ pub fn propose(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs 
     }
     let args: Vec<str> = ["pr", "create", "--head", branch.clone(), "--base", "main", "--title", t.title.clone(), "--body", t.brief.clone()]
     let output: std.sys.Output = deliver_gh(p.path, args)?
-    if !deliver_ok(output) { fail bringcore.Refused { why: deliver_reason(output, "pull request failed") } }
+    if !deliver_ok(output) {
+        // A second try finds the pull request the first one made; `gh` prints its link.
+        if output.stderr.contains("already exists") { return deliver_link(output.stderr) }
+        fail bringcore.Refused { why: deliver_reason(output, "pull request failed") }
+    }
     deliver_link(output.stdout)
 }
 
 /// Called when the owner approves. Returns one line saying what happened.
 pub fn deliver(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } {
     if p.mode is bringcore.Mode.Local { return deliver_local(p, t, tree)? }
-    deliver_pr(p, t)?
+    deliver_pr(p, t, tree)?
 }
 
 priv fn deliver_local(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } {
+    let remote: std.Option<str> = deliver_remote(p.path)?
+    if remote is .Some(name) { deliver_sync(p.path, name)? }
     bringcore.land(p.path, t.id)?
     let line: str = "merged bring/${t.id} into main"
-    let remote: std.Option<str> = deliver_remote(p.path)?
     if remote is .Some(name) {
         deliver_push(p.path, name, "main")?
         line.push(" and pushed")
@@ -137,7 +153,7 @@ priv fn deliver_local(p: bringcore.Project, t: bringcore.Task, tree: str) -> str
     line
 }
 
-priv fn deliver_pr(p: bringcore.Project, t: bringcore.Task) -> str needs { std.sys.Process } fails { bringcore.Refused } {
+priv fn deliver_pr(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } {
     let branch: str = deliver_branch(t)
     let remote: std.Option<str> = deliver_remote(p.path)?
     let .Some(name) = remote else { fail bringcore.Refused { why: "no remote to push $branch to" } }
@@ -148,5 +164,12 @@ priv fn deliver_pr(p: bringcore.Project, t: bringcore.Task) -> str needs { std.s
     }
     let merged: std.sys.Output = deliver_gh(p.path, ["pr", "merge", branch.clone(), "--merge"])?
     if !deliver_ok(merged) { fail bringcore.Refused { why: deliver_reason(merged, "merge failed") } }
-    "merged pull request for $branch"
+    // The merge is done, so trouble from here on is reported, never a refusal.
+    try {
+        deliver_sync(p.path, name)?
+        if bringcore.drop_if_landed(p.path, tree)? { "merged pull request for $branch; worktree removed" }
+        else { "merged pull request for $branch; worktree kept" }
+    } catch {
+        bringcore.Refused { why } => "merged pull request for $branch; local main not updated: $why"
+    }
 }
