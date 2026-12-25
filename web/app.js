@@ -65,6 +65,18 @@ function canApprove(state) {
   return String(state || '') === 'Ready';
 }
 
+// An approval is deliberate: a ready task, and never a second tap while one is in flight.
+function approveReady(state, sending) {
+  return canApprove(state) && !sending;
+}
+
+// A draft leaves the composer only when the daemon accepted the message. Every other answer,
+// including no answer at all, keeps the typed text so it can be sent again.
+function keepsDraft(status) {
+  const code = Number(status);
+  return !(Number.isFinite(code) && code >= 200 && code < 300);
+}
+
 function foldEvents(chats, events, lastSeq, openChat) {
   const next = (chats || []).map((c) => ({ ...c, turns: [...((c && c.turns) || [])] }));
   let seq = Number(lastSeq) || 0;
@@ -169,6 +181,8 @@ const api = {
   projectBadge,
   taskTone,
   canApprove,
+  approveReady,
+  keepsDraft,
   foldEvents,
   pollDelay,
   freshState,
@@ -282,17 +296,22 @@ if (typeof document !== 'undefined') {
     return stored;
   }
 
-  function startTokenStep() {
-    const step = parseToken(location.hash, location.href);
-    if (step.found) {
-      saveToken(step.token);
-      try {
-        history.replaceState(null, '', step.href);
-      } catch {
-        // Some browser modes refuse history edits; the token is already stored.
-      }
-      return;
+  // Takes the token out of a link, stores it, and replaces the entry so the address and the
+  // history never show it again. True when the address carried one.
+  function takeToken(hash, href) {
+    const step = parseToken(hash, href);
+    if (!step.found) return false;
+    saveToken(step.token);
+    try {
+      history.replaceState(null, '', step.href);
+    } catch {
+      // Some browser modes refuse history edits; the token is already stored.
     }
+    return true;
+  }
+
+  function startTokenStep() {
+    if (takeToken(location.hash, location.href)) return;
     saveToken(readToken());
   }
 
@@ -733,12 +752,32 @@ if (typeof document !== 'undefined') {
       body.append(note);
       const why = task.check ? 'Check: ' + task.check : 'No check command.';
       body.append(el('p', 'quiet small mono', why));
-      if (canApprove(task.state)) {
+      if (approveReady(task.state, Boolean(sheet && sheet.sending))) {
         const approve = el('button', 'primary-button', 'Approve and merge');
         approve.type = 'button';
+        approve.setAttribute('aria-label', 'Approve and merge ' + (task.title || task.id));
         approve.addEventListener('click', () => {
+          if (!sheet) return;
+          // Check the latest state again: a stale sheet must not approve, and one tap approves once.
+          const fresh = currentTask(task.id);
+          if (!fresh || !approveReady(fresh.state, Boolean(sheet.sending))) {
+            showNotice(fresh ? 'That task is not ready to approve any more.' : 'That task is gone.');
+            run(() => loadState());
+            return;
+          }
+          sheet.sending = true;
+          approve.disabled = true;
           run(async () => {
-            await post('approve', { task: task.id });
+            try {
+              await post('approve', { task: fresh.id });
+            } catch (e) {
+              // The refusal stays on screen as text, and the sheet re-checks the task.
+              showNotice((e && e.message) || 'The approval failed.');
+              sheet.sending = false;
+              await loadState();
+              renderSheet();
+              return;
+            }
             sheet = null;
             renderSheet();
             await loadState();
@@ -881,9 +920,17 @@ if (typeof document !== 'undefined') {
       const chat = currentChat();
       if (!chat) return;
       run(async () => {
-        await post('say', { chat: chat.id, text });
-        composerText.value = '';
-        composerText.focus();
+        let status = null;
+        try {
+          await post('say', { chat: chat.id, text });
+          status = 200;
+        } finally {
+          // The typed text stays after any failure, so it can be sent again.
+          if (!keepsDraft(status)) {
+            composerText.value = '';
+            composerText.focus();
+          }
+        }
       });
     });
     composerText.addEventListener('keydown', (e) => {
@@ -892,6 +939,15 @@ if (typeof document !== 'undefined') {
     sheetEl.addEventListener('close', () => {
       sheet = null;
       sheetDraft = '';
+    });
+    // A link tapped while the page is already up only changes the hash, so the first load's
+    // step never ran. Take the token and clean that history entry as well.
+    window.addEventListener('hashchange', () => {
+      if (!takeToken(location.hash, location.href)) return;
+      renderConnection();
+      renderAll();
+      loadState().catch(() => setConnected(false));
+      schedule(0);
     });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) clearTimeout(timer);

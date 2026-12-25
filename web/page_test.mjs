@@ -182,6 +182,16 @@ test('the token step leaves an unrelated address alone', () => {
   });
 });
 
+test('a token that arrives after the first load is stored and cleared too', () => {
+  const js = readFileSync(join(here, 'app.js'), 'utf8');
+  // Tapping the link while the page is already up is a same-document hash change: without this
+  // the hash stays in the address bar and back or forward shows the token again.
+  assert.match(js, /addEventListener\(\s*'hashchange'/, 'a later link must still be taken and cleaned');
+  assert.equal(js.includes('pushState'), false, 'the token entry is replaced, never added to history');
+  assert.match(js, /history\.replaceState\(null, '', /, 'the address is cleaned with replaceState');
+  assert.equal(/location\.hash\s*=/.test(js), false, 'setting the hash would leave a token entry behind');
+});
+
 test('each action maps to one API path and body', () => {
   assert.deepEqual(app.actionRequest('say', { chat: 'c1', text: 'hi' }), {
     path: '/v1/say',
@@ -215,6 +225,28 @@ test('a task is approvable only when it is ready', () => {
   assert.equal(app.canApprove('Running'), false);
 });
 
+test('an approve is deliberate: only for a ready task and only once', () => {
+  assert.equal(app.approveReady('Ready', false), true);
+  assert.equal(app.approveReady('Ready', true), false, 'a second tap while it is in flight must not fire');
+  assert.equal(app.approveReady('Failed', false), false);
+  assert.equal(app.approveReady('Running', false), false);
+  assert.equal(app.approveReady('Merged', false), false);
+  assert.equal(app.approveReady('Stopped', false), false);
+  assert.equal(app.approveReady('Queued', false), false);
+});
+
+test('a draft leaves the composer only when the daemon accepted the message', () => {
+  // Every failure keeps the typed text: an expired token, a denial, a server error, and no answer.
+  assert.equal(app.keepsDraft(401), true);
+  assert.equal(app.keepsDraft(403), true);
+  assert.equal(app.keepsDraft(500), true);
+  assert.equal(app.keepsDraft(503), true);
+  assert.equal(app.keepsDraft(null), true, 'no answer at all: the network failed');
+  assert.equal(app.keepsDraft(undefined), true);
+  assert.equal(app.keepsDraft(200), false, 'only an accepted message clears it');
+  assert.equal(app.keepsDraft(204), false);
+});
+
 test('the page has no innerHTML, eval or remote request', () => {
   const files = readdirSync(here).filter((name) => /\.(html|js|css|json|svg)$/.test(name) && name !== 'page_test.mjs');
   assert.ok(files.length >= 5, `found ${files.join(', ')}`);
@@ -245,6 +277,14 @@ test('the phone page declares its viewport, keyboard and safe areas', () => {
   assert.match(css, /env\(safe-area-inset-bottom\)/);
   assert.match(css, /prefers-reduced-motion/);
   assert.match(css, /min-height:\s*44px/);
+});
+
+test('the chat header and the drawer edge hold their layout limits', () => {
+  const css = readFileSync(join(here, 'style.css'), 'utf8');
+  // One auto grid track grew past the viewport and pushed the chat 48 px sideways at 412 px.
+  assert.match(css, /\.chat-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/);
+  // The drawer edge is a tap target as well as a swipe strip, so it cannot be thinner than a thumb.
+  assert.match(css, /\.edge\s*\{[^}]*width:\s*44px/);
 });
 
 test('the manifest installs the page to the home screen', () => {
