@@ -4,7 +4,9 @@
 
 > **a stupidly simple way to run every coding agent you own.** one log. one keypress. no babysitting.
 
-### Bring your ideas. They come back merged.
+### Bring your ideas. Rule your agents with one ring.
+
+*Seven lanes, one log to bind them — and the ring is a file.*
 
 ![The bring phone page: a CTO chat with a project badge, streamed replies, a tool call, the model menu and the composer](assets/bring-phone-chat.png)
 *The ring in your pocket: same chats, same log, same approvals — one HTML page, no app store.*
@@ -57,6 +59,9 @@ palette, not a mood board.
 | **systemd user service** | `scripts/install`, `scripts/bring.service` | `Restart=on-failure` with `KillMode=mixed` keeps one daemon alive across crashes without `sudo` and without sandbox flags that would break the agents' own `bwrap`. |
 
 ## The ring: one log, many clients
+
+`bring` is the verb; the ring is the log. You bring the idea, the ring picks the lane that runs it,
+and one keypress lands it — that is the whole loop, and every part of it is a line in one file.
 
 ![Architecture: four agent CLIs feed a sandboxed runner that appends to one event log, while the terminal, window and phone read it](assets/bring-ring.svg)
 *Every arrow is a real code path: `core/launch.blood`, `app/bring/work.blood`, `app/bring/api.blood`.*

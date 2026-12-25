@@ -20,8 +20,8 @@
   </g>
   <!-- wordmark -->
   <text x="288" y="146" font-family="Anton, Impact, 'Arial Black', 'Helvetica Neue', sans-serif" font-size="112" letter-spacing="3" fill="#fff3ec">BRING</text>
-  <text x="292" y="196" font-family="'IBM Plex Mono', ui-monospace, 'DejaVu Sans Mono', monospace" font-size="27" fill="#ff93ae">seven lanes. one log to bind them.</text>
-  <text x="292" y="238" font-family="'IBM Plex Mono', ui-monospace, 'DejaVu Sans Mono', monospace" font-size="19" fill="#c5b0ce">written in blood 0.0.22 — four releases in three days</text>
+  <text x="292" y="196" font-family="'IBM Plex Mono', ui-monospace, 'DejaVu Sans Mono', monospace" font-size="27" fill="#ff93ae">bring your ideas — rule your agents with one ring</text>
+  <text x="292" y="238" font-family="'IBM Plex Mono', ui-monospace, 'DejaVu Sans Mono', monospace" font-size="19" fill="#c5b0ce">seven lanes. one log to bind them. written in blood 0.0.22</text>
   <!-- stamp -->
   <g transform="translate(880 56) rotate(-6)">
     <rect x="0" y="0" width="252" height="58" fill="none" stroke="#ff4258" stroke-width="2" opacity="0.9"/>
