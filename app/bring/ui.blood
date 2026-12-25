@@ -2,5 +2,499 @@
 /// The card `tui-join` in plans/bring.md holds the full contract.
 namespace bring
 
-/// Opens the UI against the daemon at `base`. Returns the exit code.
-pub fn run_ui(base: str, token: str) -> u8 { 1 }
+/// Which pane owns the keys.
+@derive(Copy, Eq, Show)
+pub enum UiFocus { Sidebar, Chat, Lanes }
+
+/// What one key press asks the hosted loop to do.
+@derive(Show)
+pub enum UiKey { Ignore, Redraw, Quit, Send { cmd: Cmd } }
+
+/// Everything the app knows between frames.
+pub struct Ui {
+    snap: Snapshot = Snapshot {}
+    sidebar: Sidebar = Sidebar {}
+    chat: ChatPane = ChatPane {}
+    lanes: Lanes = Lanes {}
+    focus: UiFocus = .Sidebar
+    /// The lanes pane is always up at 100 columns or more, and hidden behind `l` below that.
+    lanes_open: bool = false
+    help: bool = false
+    down: bool = false
+    why: str = ""
+    now_ms: i64 = 0i64
+}
+
+/// One fetch: the message for the app, the event mark it reached, and whether a turn may be streaming.
+@derive(Show)
+pub struct UiFetch { msg: Msg, seq: u64, busy: bool }
+
+/// A window of 100 columns shows the lanes beside the chat; below 60 only the focused pane fits.
+priv const UI_WIDE_COLS: u64 = 100u64
+priv const UI_NARROW_COLS: u64 = 60u64
+priv const UI_SIDEBAR_COLS: u16 = 26u16
+priv const UI_LANES_COLS: u16 = 30u16
+
+/// The daemon sends lanes and projects again this often, and a streaming turn keeps the fast poll.
+priv const UI_STATE_NS: u64 = 30_000_000_000u64
+priv const UI_HOT_NS: u64 = 60_000_000_000u64
+priv const UI_BUSY_NS: u64 = 100_000_000u64
+priv const UI_IDLE_NS: u64 = 1_000_000_000u64
+priv const UI_REQUESTS: u64 = 64u64
+priv const UI_INBOX: u64 = 256u64
+
+pub fn ui_new() -> Ui { Ui {} }
+
+pub fn ui_draw(w: Ui, mut v: tui.View<Msg>) {
+    let cols = v.width().to_u64()
+    let th = v.theme()
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        if w.down {
+            v.text("bring serve", foreground: th.danger.foreground, bold: true, width: .Fill)
+            v.text_untrusted("daemon down: ${w.why}", foreground: th.quiet.foreground, dim: true, width: .Fill)
+        }
+        v.row(width: .Fill, height: .Fill) { mut v =>
+            if cols < UI_NARROW_COLS {
+                match w.focus {
+                    UiFocus.Sidebar => ui_pane_sidebar(w, true, .Fill, mut v),
+                    UiFocus.Chat => ui_pane_chat(w, true, mut v),
+                    UiFocus.Lanes => ui_pane_lanes(w, true, .Fill, mut v),
+                }
+            } else if cols < UI_WIDE_COLS {
+                if w.lanes_open {
+                    ui_pane_chat(w, w.focus == UiFocus.Chat, mut v)
+                    ui_pane_lanes(w, w.focus == UiFocus.Lanes, .fixed(UI_LANES_COLS), mut v)
+                } else {
+                    ui_pane_sidebar(w, w.focus == UiFocus.Sidebar, .fixed(UI_SIDEBAR_COLS), mut v)
+                    ui_pane_chat(w, w.focus == UiFocus.Chat, mut v)
+                }
+            } else {
+                ui_pane_sidebar(w, w.focus == UiFocus.Sidebar, .fixed(UI_SIDEBAR_COLS), mut v)
+                ui_pane_chat(w, w.focus == UiFocus.Chat, mut v)
+                ui_pane_lanes(w, w.focus == UiFocus.Lanes, .fixed(UI_LANES_COLS), mut v)
+            }
+        }
+        if w.help { ui_draw_help(mut v) }
+    }
+}
+
+/// Focus is a word, not only a colour.
+priv fn ui_tag(name: str, focused: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row_keyed("ui-tag-${name}", width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+        if focused {
+            v.text("${name} *", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+        } else {
+            v.text(name, foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true)
+        }
+    }
+}
+
+priv fn ui_pane_sidebar(w: Ui, focused: bool, width: tui.Sizing, mut v: tui.View<Msg>) {
+    v.col_keyed("ui-sidebar", width: width, height: .Fill, background: v.theme().sunken) { mut v =>
+        ui_tag("SIDEBAR", focused, mut v)
+        sidebar_draw(w.sidebar, w.snap, focused, w.now_ms, mut v)
+    }
+}
+
+priv fn ui_pane_chat(w: Ui, focused: bool, mut v: tui.View<Msg>) {
+    v.col_keyed("ui-chat", width: .Fill, height: .Fill) { mut v =>
+        ui_tag("CHAT", focused, mut v)
+        chat_draw(w.chat, w.snap, focused, mut v)
+    }
+}
+
+priv fn ui_pane_lanes(w: Ui, focused: bool, width: tui.Sizing, mut v: tui.View<Msg>) {
+    v.col_keyed("ui-lanes", width: width, height: .Fill, background: v.theme().sunken) { mut v =>
+        ui_tag("LANES", focused, mut v)
+        lanes_draw(w.lanes, w.snap, focused, mut v)
+    }
+}
+
+priv fn ui_draw_help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let cols: u16 = v.width()
+    let rows: u16 = v.height()
+    let want_w: u16 = if cols > 54u16 { 54u16 } else { cols }
+    let want_h: u16 = if rows > 9u16 { 9u16 } else { rows }
+    v.overlay("ui-help", tui.Overlay {
+        width: tui.Sizing.fixed(want_w),
+        height: tui.Sizing.fixed(want_h),
+        border: tui.Border.Single,
+        padding: tui.Insets.all(1u8),
+        background: th.overlay,
+    }) { mut v =>
+        v.text("keys", foreground: th.accent.foreground, bold: true)
+        v.text("tab pane  l lanes  n new  / find", foreground: th.text.foreground)
+        v.text("e archive  b brain  a approve  x stop", foreground: th.text.foreground)
+        v.text("p pause  q quits  ? help", foreground: th.text.foreground)
+        v.text("esc closes this help", foreground: th.faint.foreground, dim: true)
+    }
+}
+
+/// True when a letter would reach a text field, so it must not be read as a shortcut.
+priv fn ui_text_mode(w: Ui) -> bool {
+    if w.focus == UiFocus.Chat { return true }
+    w.focus == UiFocus.Sidebar && w.sidebar.searching
+}
+
+priv fn ui_focus_next(mut w: Ui) {
+    match w.focus {
+        UiFocus.Sidebar => { w.focus = UiFocus.Chat },
+        UiFocus.Chat => {
+            w.focus = UiFocus.Lanes
+            w.lanes_open = true
+        },
+        UiFocus.Lanes => { w.focus = UiFocus.Sidebar },
+    }
+}
+
+/// Plain (unmodified) `want` typed by this key.
+priv fn ui_char(code: u32, mods: u8, want: u32) -> bool {
+    mods == 0u8 && code == want
+}
+
+pub fn ui_key(mut w: Ui, ev: terminal.Event) -> UiKey {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key } {
+        if kind == terminal.KEY_RELEASE { return UiKey.Ignore }
+        let point: terminal.Event = terminal.Event.Key { code, mods, kind, key, us_key }
+        if w.help {
+            if code == terminal.KEY_ESCAPE || ui_char(code, mods, 63u32) {
+                w.help = false
+                return UiKey.Redraw
+            }
+            if ui_char(code, mods, 113u32) { return UiKey.Quit }
+            return UiKey.Ignore
+        }
+        if code == terminal.KEY_TAB && mods == 0u8 {
+            if w.sidebar.searching {
+                w.sidebar.searching = false
+                w.sidebar.search = ""
+            }
+            ui_focus_next(mut w)
+            return UiKey.Redraw
+        }
+        let pane: Option<Msg> = match w.focus {
+            UiFocus.Sidebar => sidebar_key(mut w.sidebar, w.snap, point),
+            UiFocus.Chat => chat_key(mut w.chat, w.snap, point),
+            UiFocus.Lanes => lanes_key(mut w.lanes, w.snap, point),
+        }
+        if pane is Option.Some(m) {
+            match ui_update(mut w, move m) {
+                Option.Some(cmd) => return UiKey.Send { cmd },
+                Option.None => return UiKey.Redraw,
+            }
+        }
+        if !ui_text_mode(w) {
+            if ui_char(code, mods, 63u32) {
+                w.help = true
+                return UiKey.Redraw
+            }
+            if ui_char(code, mods, 113u32) { return UiKey.Quit }
+            if ui_char(code, mods, 108u32) {
+                w.lanes_open = !w.lanes_open
+                if !w.lanes_open && w.focus == UiFocus.Lanes { w.focus = UiFocus.Chat }
+                return UiKey.Redraw
+            }
+            if ui_char(code, mods, 112u32) {
+                return UiKey.Send { cmd: Cmd.Pause { on: !w.snap.state.paused } }
+            }
+        }
+        return UiKey.Ignore
+    }
+    UiKey.Ignore
+}
+
+pub fn ui_update(mut w: Ui, move msg: Msg) -> Option<Cmd> {
+    match msg {
+        Msg.Loaded { json } => {
+            ui_absorb(mut w, json)
+            Option.None
+        },
+        Msg.Lost { why } => {
+            w.down = true
+            w.why = why
+            Option.None
+        },
+        Msg.Open { chat } => {
+            w.chat.chat = chat.clone()
+            w.chat.follow = true
+            w.chat.scroll = 0u64
+            w.chat.brains = false
+            w.focus = UiFocus.Chat
+            Option.Some(Cmd.Read { chat })
+        },
+        Msg.Send { cmd } => Option.Some(cmd),
+        Msg.Tick => Option.None,
+    }
+}
+
+/// Folds one fetched body into the app: an events array, or a full snapshot with the lanes.
+priv fn ui_absorb(mut w: Ui, json: str) {
+    let trimmed: str = std.text.trim_start(json)
+    if std.text.starts_with(trimmed, "[") {
+        let parsed: Result<Vec<bringcore.Event>, std.json.Bad> = try { std.json.decode<Vec<bringcore.Event>>(trimmed)? }
+        match parsed {
+            .Ok(es) => {
+                for e in es {
+                    if e.at_ms > w.now_ms { w.now_ms = e.at_ms }
+                    bringcore.apply(mut w.snap.state, e)
+                }
+            },
+            .Err(_) => (),
+        }
+        return
+    }
+    let parsed: Result<Snapshot, std.json.Bad> = try { std.json.decode<Snapshot>(trimmed)? }
+    match parsed {
+        .Ok(s) => {
+            w.snap = s
+            w.down = false
+            w.why = ""
+            for i in 0..w.snap.state.chats.len() {
+                if w.snap.state.chats[i].last_ms > w.now_ms { w.now_ms = w.snap.state.chats[i].last_ms }
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// One GET: the full snapshot when `reload`, else the events after `since`.
+pub fn ui_fetch(base: str, token: str, since: u64, reload: bool) -> UiFetch needs { http.Client } {
+    let path: str = if reload { "/v1/state" } else { "/v1/events?since=$since" }
+    let answer: Result<str, CallError> = try { call_daemon(base, token, path, .None)? }
+    let body: str = match answer {
+        .Ok(b) => b,
+        .Err(CallError.Down) => return ui_down_fetch("the daemon is not running", since),
+        .Err(CallError.Said { status, why }) => return ui_down_fetch("${status}: ${why}", since),
+    }
+    if reload {
+        let parsed: Result<Snapshot, std.json.Bad> = try { std.json.decode<Snapshot>(body)? }
+        match parsed {
+            .Ok(s) => {
+                let busy = ui_any_busy(s.state)
+                return UiFetch { msg: Msg.Loaded { json: body }, seq: s.state.seq, busy }
+            },
+            .Err(_) => return ui_down_fetch("the daemon sent unreadable state", since),
+        }
+    }
+    let parsed: Result<Vec<bringcore.Event>, std.json.Bad> = try { std.json.decode<Vec<bringcore.Event>>(body)? }
+    match parsed {
+        .Ok(es) => {
+            let mark = since
+            let busy = false
+            for e in es {
+                if e.seq > mark { mark = e.seq }
+                if ui_event_streams(e.kind) { busy = true }
+                if e.kind == .TurnDone || e.kind == .TurnFailed { busy = false }
+            }
+            UiFetch { msg: Msg.Loaded { json: body }, seq: mark, busy }
+        },
+        .Err(_) => ui_down_fetch("the daemon sent unreadable events", since),
+    }
+}
+
+priv fn ui_down_fetch(move why: str, since: u64) -> UiFetch {
+    UiFetch { msg: Msg.Lost { why }, seq: since, busy: false }
+}
+
+/// Kinds that mean a turn or a task is still producing something.
+priv fn ui_event_streams(kind: bringcore.Kind) -> bool {
+    kind == .UserSaid || kind == .AgentText || kind == .AgentTool || kind == .SessionSet || kind == .Usage
+}
+
+pub fn ui_any_busy(s: bringcore.State) -> bool {
+    for i in 0..s.chats.len() {
+        if s.chats[i].busy { return true }
+    }
+    false
+}
+
+pub fn ui_poll_gap_ns(busy: bool) -> u64 {
+    if busy { UI_BUSY_NS } else { UI_IDLE_NS }
+}
+
+pub fn ui_command_path(c: Cmd) -> str {
+    match c {
+        Cmd.NewChat { .. } => "/v1/chat",
+        Cmd.Title { .. } => "/v1/title",
+        Cmd.Archive { .. } => "/v1/archive",
+        Cmd.Read { .. } => "/v1/read",
+        Cmd.Note { .. } => "/v1/note",
+        Cmd.Say { .. } => "/v1/say",
+        Cmd.AddTask { .. } => "/v1/task",
+        Cmd.Stop { .. } => "/v1/stop",
+        Cmd.SetBrain { .. } => "/v1/brain",
+        Cmd.Approve { .. } => "/v1/approve",
+        Cmd.Pause { .. } => "/v1/pause",
+        Cmd.AddProject { .. } => "/v1/project",
+        Cmd.RemoveProject { .. } => "/v1/project/remove",
+    }
+}
+
+@derive(std.Json) priv struct UiNewChat { project: str, text: str }
+@derive(std.Json) priv struct UiTitle { chat: str, title: str }
+@derive(std.Json) priv struct UiArchive { chat: str, on: bool }
+@derive(std.Json) priv struct UiChatRef { chat: str }
+@derive(std.Json) priv struct UiNote { text: str }
+@derive(std.Json) priv struct UiSay { chat: str, text: str }
+@derive(std.Json) priv struct UiTask { chat: str, project: str, title: str, brief: str, check: str }
+@derive(std.Json) priv struct UiTaskRef { task: str }
+@derive(std.Json) priv struct UiBrain { chat: str, lane: bringcore.Lane }
+@derive(Copy, std.Json) priv struct UiPause { on: bool }
+@derive(std.Json) priv struct UiProjectRef { name: str }
+@derive(std.Json) priv struct UiProjectBody { name: str, path: str, mode: bringcore.Mode, merge: bringcore.Merge, autopilot: bool }
+
+priv fn ui_command_body(move c: Cmd) -> str {
+    match c {
+        Cmd.NewChat { project, text } => std.json.encode<UiNewChat>(UiNewChat { project, text }),
+        Cmd.Title { chat, title } => std.json.encode<UiTitle>(UiTitle { chat, title }),
+        Cmd.Archive { chat, on } => std.json.encode<UiArchive>(UiArchive { chat, on }),
+        Cmd.Read { chat } => std.json.encode<UiChatRef>(UiChatRef { chat }),
+        Cmd.Note { text } => std.json.encode<UiNote>(UiNote { text }),
+        Cmd.Say { chat, text } => std.json.encode<UiSay>(UiSay { chat, text }),
+        Cmd.AddTask { chat, project, title, brief, check } => std.json.encode<UiTask>(UiTask { chat, project, title, brief, check }),
+        Cmd.Stop { task } => std.json.encode<UiTaskRef>(UiTaskRef { task }),
+        Cmd.SetBrain { chat, lane } => std.json.encode<UiBrain>(UiBrain { chat, lane }),
+        Cmd.Approve { task } => std.json.encode<UiTaskRef>(UiTaskRef { task }),
+        Cmd.Pause { on } => std.json.encode<UiPause>(UiPause { on }),
+        Cmd.AddProject { project } => std.json.encode<UiProjectBody>(UiProjectBody {
+            name: project.name,
+            path: project.path,
+            mode: project.mode,
+            merge: project.merge,
+            autopilot: project.autopilot,
+        }),
+        Cmd.RemoveProject { name } => std.json.encode<UiProjectRef>(UiProjectRef { name }),
+    }
+}
+
+/// Posts one command. A refusal becomes a message for the app; an accepted one returns nothing.
+pub fn ui_post(base: str, token: str, move c: Cmd) -> Option<Msg> needs { http.Client } {
+    let path = ui_command_path(c)
+    let body = ui_command_body(move c)
+    let answer: Result<str, CallError> = try { call_daemon(base, token, path, .Some(body))? }
+    match answer {
+        .Ok(_) => Option.None,
+        .Err(CallError.Down) => Option.Some(Msg.Lost { why: "the daemon is not running" }),
+        .Err(CallError.Said { status, why }) => Option.Some(Msg.Lost { why: "${status}: ${why}" }),
+    }
+}
+
+/// Posts every queued command, then fetches once, so a key press answers on the next poll.
+priv fn ui_worker(
+    base: str, token: str,
+    reqs: std.sync.Channel<Cmd>,
+    move sink: std.sync.Sink<Msg>,
+    waker: terminal.Waker,
+) needs { http.Client, std.sys.Clock, terminal.TermWakeSys } {
+    let seq = 0u64
+    let hot_until = 0u64
+    let last_state = 0u64
+    let reload = true
+    loop {
+        let posted = false
+        let more = true
+        while more {
+            match reqs.try_recv() {
+                .Ok(cmd) => {
+                    ui_posted(base, token, move cmd, sink, waker)
+                    posted = true
+                },
+                .Err(_) => more = false,
+            }
+        }
+        if posted { hot_until = std.sys.Clock.now() + UI_HOT_NS }
+        let now = std.sys.Clock.now()
+        let want_state = reload || now - last_state >= UI_STATE_NS
+        let fetched = ui_fetch(base, token, seq, want_state)
+        if want_state {
+            reload = false
+            last_state = now
+        }
+        if fetched.seq > seq { seq = fetched.seq }
+        if fetched.busy { hot_until = now + UI_HOT_NS }
+        let _ = sink.send(fetched.msg)
+        let _ = waker.wake()
+        let busy = fetched.busy || now < hot_until
+        match reqs.recv_timeout(ui_poll_gap_ns(busy)) {
+            .Ok(cmd) => ui_posted(base, token, move cmd, sink, waker),
+            .Err(_) => (),
+        }
+        if std.sync.Channel.is_closed(reqs) {
+            std.sync.Sink.release(move sink)
+                    return
+        }
+    }
+}
+
+/// Posts one command from the worker and wakes the app when the daemon refuses it.
+priv fn ui_posted(base: str, token: str, move c: Cmd, sink: std.sync.Sink<Msg>, waker: terminal.Waker) needs { http.Client, terminal.TermWakeSys } {
+    match ui_post(base, token, move c) {
+        Option.Some(lost) => {
+            let _ = sink.send(move lost)
+            let _ = waker.wake()
+        },
+        Option.None => (),
+    }
+}
+
+pub fn run_ui(base: str, token: str) -> u8 needs { http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let config: tui.RunConfig = tui.RunConfig { title: "bring" }
+    let rt: tui.Runtime<Msg> = tui.Runtime.new<Msg>(132u16, 34u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake: terminal.WakeChannel = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(UI_INBOX)
+    let reqs: std.sync.Channel<Cmd> = std.sync.Channel.new<Cmd>(UI_REQUESTS)
+    let sink: std.sync.Sink<Msg> = inbox.sink()
+    let req_msg: std.sync.Sink<Cmd> = reqs.sink()
+    let req_event: std.sync.Sink<Cmd> = req_msg.share()
+    let waker: terminal.Waker = wake.waker()
+    let w: Ui = ui_new()
+    let code = 1i32
+    if wake.is_open() {
+        scope {
+            let worker = fork { ui_worker(base.clone(), token.clone(), reqs, sink.share(), waker) }
+            code = tui.run(
+                mut rt, mut w, config, wake, inbox,
+                { s, mut v => ui_draw(s, mut v) },
+                { mut s, move msg => ui_on_msg(mut s, move msg, req_msg) },
+                { mut s, ev, _ => ui_on_event(mut s, ev, req_event) },
+            )
+            std.sync.Sink.close(req_msg)
+            std.sync.Sink.close(req_event)
+            match std.tasks.Task.join(move worker) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Sink.release(move req_msg)
+    std.sync.Sink.release(move req_event)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move reqs)
+    if code == 0i32 { 0u8 } else { 1u8 }
+}
+
+priv fn ui_on_msg(mut w: Ui, move msg: Msg, req: std.sync.Sink<Cmd>) -> tui.Action {
+    match ui_update(mut w, move msg) {
+        Option.Some(cmd) => {
+            let _ = req.try_send(move cmd)
+            tui.Action.Redraw
+        },
+        Option.None => tui.Action.Redraw,
+    }
+}
+
+priv fn ui_on_event(mut w: Ui, ev: terminal.Event, req: std.sync.Sink<Cmd>) -> tui.Action {
+    match ui_key(mut w, ev) {
+        UiKey.Quit => tui.Action.Quit,
+        UiKey.Send { cmd } => {
+            let _ = req.try_send(move cmd)
+            tui.Action.Redraw
+        },
+        UiKey.Redraw => tui.Action.Redraw,
+        UiKey.Ignore => tui.Action.None,
+    }
+}

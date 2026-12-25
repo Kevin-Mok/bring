@@ -1,4 +1,69 @@
 /// Entry point. The card `tui-join` fills it in.
 namespace bring
 
-pub fn main() -> u8 { 0 }
+/// The daemon's loopback address and port. Keep them in one place, because the phone link and the
+/// service file both assume 7410.
+priv const MAIN_PORT: u16 = 7410u16
+priv const MAIN_BASE: str = "http://127.0.0.1:7410"
+
+/// Where a command line goes before any work starts.
+@derive(Copy, Eq, Show)
+pub enum MainRoute { Ui, Status, Serve, Command }
+
+/// No words opens the app when both ends are a terminal, and prints `status` when the output is piped.
+/// `serve` is the daemon; anything else is a command.
+pub fn main_route(args: Vec<str>, tty: bool) -> MainRoute {
+    if args.is_empty() {
+        if tty { return MainRoute.Ui } else { return MainRoute.Status }
+    }
+    if args[0u64] == "serve" { return MainRoute.Serve }
+    MainRoute.Command
+}
+
+/// Colour needs a terminal that wants it: piped output and `NO_COLOR` are plain text.
+pub fn main_wants_color(tty: bool, no_color: bool) -> bool {
+    tty && !no_color
+}
+
+pub fn main() -> u8 {
+    provide {
+        http.Client.Host,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        let args: Vec<str> = std.os.args()
+        let tty: bool = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        let home: str = std.sys.Env.var_non_empty("HOME") ?? ""
+        let token: str = read_token(home)
+        let no_color: bool = match std.sys.Env.var_non_empty("NO_COLOR") {
+            Option.Some(_) => true,
+            Option.None => false,
+        }
+        let color: bool = main_wants_color(std.sys.Stdio.is_tty(1), no_color)
+        match main_route(args, tty) {
+            MainRoute.Ui => return run_ui(MAIN_BASE, token),
+            MainRoute.Status => {
+                let (code, out, err) = run_command(["status"], MAIN_BASE, token, false)
+                return main_print(code, out, err)
+            },
+            MainRoute.Serve => return serve(home, MAIN_PORT),
+            MainRoute.Command => {
+                let (code, out, err) = run_command(args, MAIN_BASE, token, color)
+                main_print(code, out, err)
+            },
+        }
+    }
+}
+
+/// Writes the command's output where it belongs and returns its exit code. A broken stdout is a failure.
+priv fn main_print(code: u8, out: str, err: str) -> u8 needs { std.sys.Stdio } {
+    if out.len() > 0u64 {
+        let bytes: Vec<u8> = std.bytes.of_str(out)
+        try { std.sys.Stdio.write_out(bytes.view_of())? } catch { std.sys.IoError { .. } => return 1u8 }
+    }
+    if err.len() > 0u64 { std.sys.Stdio.eprintln(err) }
+    code
+}

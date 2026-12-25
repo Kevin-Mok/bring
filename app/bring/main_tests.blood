@@ -1,0 +1,27 @@
+/// Tests for the entry point: routing, colour and output.
+namespace bring
+
+test "main opens the app with no words on a terminal" {
+    assert main_route(Vec.new<str>(), true) == MainRoute.Ui
+}
+
+test "main prints status with no words when output is piped" {
+    assert main_route(Vec.new<str>(), false) == MainRoute.Status
+}
+
+test "main routes serve to the daemon" {
+    assert main_route(["serve"], true) == MainRoute.Serve
+    assert main_route(["serve"], false) == MainRoute.Serve
+}
+
+test "main routes every other word to the commands" {
+    assert main_route(["status", "--json"], true) == MainRoute.Command
+    assert main_route(["task", "list"], false) == MainRoute.Command
+}
+
+test "main wants colour only on a terminal without NO_COLOR" {
+    assert main_wants_color(true, false)
+    assert !main_wants_color(true, true)
+    assert !main_wants_color(false, false)
+    assert !main_wants_color(false, true)
+}
