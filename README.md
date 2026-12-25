@@ -1,4 +1,4 @@
-![bring — seven lesser rings, one to bind them, written in Blood 0.0.22](assets/bring.svg)
+![bring — seven rings of power, one lord, one ring, written in Blood 0.0.22](assets/bring.svg)
 
 # bring
 
@@ -6,7 +6,7 @@
 
 ### Bring your ideas. Rule your agents with one ring.
 
-*Seven lesser rings, one to bind them — and that ring is a file.*
+*Seven rings of power — one lord, one ring — paced, switched, stopped, sent. And that ring is a file.*
 
 ![The bring phone page: a CTO chat with a project badge, streamed replies, a tool call, the model menu and the composer](assets/bring-phone-chat.png)
 *The ring in your pocket: same chats, same ring, same approvals — one HTML page, no app store.*
@@ -29,6 +29,11 @@ own palette, not a mood board.
 - **Sandboxed by default, not by policy.** Each turn gets its own worktree in `bwrap`: logins, the
   owner token and `/run` are masked, background jobs die with the turn, and `opencode` is pinned to
   `--standalone` so its tools cannot escape into a shared server.
+- **Paced, switched, stopped, sent.** Every 30 seconds the ring reads what is actually left on each
+  lane (`quotarev --json`) and sets the pace: the drained ring rests, the rich one launches, and a
+  429 sends a lane to rest instead of burning a retry. `bring brain` swaps a chat's lane for its
+  next turn, `bring pause` holds the queue, `bring task stop` ends a running turn, and
+  `bring resume` sends work again.
 - **Your keypress before merge.** A task passes its own `check` first, becomes **Ready**, then waits
   for `bring approve TASK` — unless you set a project to `--merge auto`.
 
@@ -51,7 +56,7 @@ own palette, not a mood board.
 | **Event log as the only truth** | `core/log.blood`, `core/state.blood` | State folds from `events.jsonl` on every start, so a crash loses nothing and the TUI, API, GUI and phone read identical numbers. `append` then `apply` makes a failed write a no-op instead of a half-truth. |
 | **`bwrap` sandbox per turn** | `core/launch.blood` | Agents get a worktree, not the machine: logins and the owner token hidden, `/run` masked, jobs dying with the turn, each lane's CLI flags pinned so tools cannot escape into a shared server. |
 | **One runner, four parsers** | `app/bring/runner.blood`, `core/parse_*.blood` | Claude, Codex and OpenCode print one JSON object per line when headless and agy prints plain text, so streaming, stop and "20 stderr lines on failure" live in one runner behind four small parsers instead of four copies. |
-| **Lane quotas via `quotarev`** | `core/quota`, `app/bring/work.blood` | Launches follow real remaining quota per lane (`od`, `codex`, `zai`, `free`, `claude`, `agy`, `go`), so idle lanes pick up work without spending tokens on a supervisor, and a 429 rests a lane instead of burning a retry. |
+| **Lane quotas via `quotarev`** | `core/quota`, `app/bring/work.blood` | The pace comes from real remaining quota per lane (`od`, `codex`, `zai`, `free`, `claude`, `agy`, `go`): a drained lane rests, a rich one launches, and idle rings pick up work without spending tokens on a supervisor. |
 | **Local HTTP API, no framework** | `app/bring/api.blood` | Token roles (owner vs agent) compared in constant time, 1 MiB body cap, and a `/v1` contract small enough to audit — the phone page, the CLI and the GUI all speak it. |
 | **Terminal UI, GUI parts, phone page** | `app/bring/ui*.blood`, `app/gui/parts.blood`, `web/` | Keyboard-first at 160/90/50 columns, shared drawing parts for the window, and a framework-free phone page (one JS module, no build step, no outside request, `default-src 'self'`). |
 | **Bash harness scripts** | `scripts/` | `check`, `vendor`, `install`, `phone`, `prove` are plain bash with temporary homes and fake binaries: no service installed in tests, no real credentials, no network. |
@@ -59,8 +64,10 @@ own palette, not a mood board.
 
 ## The ring: one truth, many clients
 
-`bring` is the verb; the ring is the log. You bring the idea, the ring picks the lane that runs it,
-and one keypress lands it — that is the whole loop, and every part of it is a line in one file.
+`bring` is the verb, the ring is the log, and you are the lord of the seven. You bring the idea,
+and the one ring reads which of the seven still has power, sets that lane's pace, switches it when
+you say so, stops it when it must, and sends it again — then one keypress lands the result. Every
+part of that loop is a line in one file: `core/quota` reads the power, `core/log` keeps the ring.
 
 ![Architecture: four agent CLIs feed a sandboxed runner that appends to one event log, while the terminal, window and phone read it](assets/bring-ring.svg)
 *Every arrow is a real code path: `core/launch.blood`, `app/bring/work.blood`, `app/bring/api.blood`.*
