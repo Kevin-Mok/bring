@@ -10,61 +10,55 @@ priv const serve_TICK_MS: u64 = 1_000u64
 priv const serve_WORKERS: u64 = 18u64
 priv const serve_NAP_MS: i64 = 100i64
 
+/// What `main` needs before it can provide the daemon. Fails with the reason to print.
+pub struct ServeSetup { agent: str, owner: str, projects: Vec<bringcore.Project> }
+
+pub fn serve_setup(home: str) -> std.Result<ServeSetup, str> needs { std.sys.Fs, std.sys.Random } {
+    let (agent, owner): (str, str) = match daemon_serve_tokens(home) {
+        .Ok(v) => v,
+        .Err(why) => return .Err(why.clone()),
+    }
+    match daemon_serve_projects(home) {
+        .Ok(projects) => .Ok(ServeSetup { agent: agent, owner: owner, projects: projects }),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
 /// Serves on 127.0.0.1:`port` until SIGINT or SIGTERM. Returns the exit code.
-pub fn serve(home: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.os.Libc } {
-    let tokens: std.Result<(str, str), str> = daemon_serve_tokens(home.clone())
-    let pair: (str, str) = match tokens {
-        .Ok(v) => v,
-        .Err(why) => {
-            std.os.eprint("bring serve: $why\n") ?? ()
+pub fn serve(port: u16) -> u8 needs { http.App, DaemonCtl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc } {
+    // The port comes first: a second daemon must not touch the first one's log.
+    let listener: std.os.Fd = try {
+        http.listen(port)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.os.eprint("bring serve: port $port is taken; is bring already running?\n") ?? ()
             return 1u8
         },
     }
-    let agent: str = pair.0
-    let owner: str = pair.1
-    let projects: std.Result<Vec<bringcore.Project>, str> = daemon_serve_projects(home.clone())
-    let list: Vec<bringcore.Project> = match projects {
-        .Ok(v) => v,
-        .Err(why) => {
-            std.os.eprint("bring serve: $why\n") ?? ()
-            return 1u8
-        },
+    defer std.sys.Net.close(move listener) ?? ()
+    let refused: str = try {
+        let _ = DaemonCtl.start()?
+        ""
+    } catch {
+        CmdError.NotFound { what } => what.clone(),
+        CmdError.Invalid { why } => why.clone(),
     }
-    provide { std.sys.Signals.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks, DaemonSourcesLive, Daemon(home.clone(), list.clone()), Api(agent.clone(), owner.clone()) } {
-        // The port comes first: a second daemon must not touch the first one's log.
-        let listener: std.os.Fd = try {
-            http.listen(port)?
-        } catch {
-            std.sys.IoError { .. } => {
-                std.os.eprint("bring serve: port $port is taken; is bring already running?\n") ?? ()
-                return 1u8
-            },
-        }
-        defer std.sys.Net.close(move listener) ?? ()
-        let refused: str = try {
-            let _ = DaemonCtl.start()?
-            ""
-        } catch {
-            CmdError.NotFound { what } => what.clone(),
-            CmdError.Invalid { why } => why.clone(),
-        }
-        if !refused.is_empty() {
-            std.os.eprint("bring serve: $refused\n") ?? ()
-            return 1u8
-        }
-        let watcher: std.sys.SignalWatcher = try {
-            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-        } catch {
-            std.sys.IoError { .. } => return 1u8,
-        }
-        defer std.sys.SignalWatcher.close(watcher) ?? ()
-        scope {
-            let pool = fork { std.tasks.par_for<u64>(Vec.from_fn(serve_WORKERS, |i: u64| -> u64 { i }), |i: u64| { serve_work() }) }
-            let code: u8 = serve_listen(listener, watcher)
-            DaemonCtl.close()
-            std.tasks.Task.join_ok(move pool)
-            code
-        }
+    if !refused.is_empty() {
+        std.os.eprint("bring serve: $refused\n") ?? ()
+        return 1u8
+    }
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    defer std.sys.SignalWatcher.close(watcher) ?? ()
+    scope {
+        let pool = fork { std.tasks.par_for<u64>(Vec.from_fn(serve_WORKERS, |i: u64| -> u64 { i }), |i: u64| { serve_work() }) }
+        let code: u8 = serve_listen(listener, watcher)
+        DaemonCtl.close()
+        std.tasks.Task.join_ok(move pool)
+        code
     }
 }
 
@@ -191,7 +185,7 @@ priv fn daemon_serve_projects(home: str) -> std.Result<Vec<bringcore.Project>, s
 }
 
 /// What a real agent and a real check need: the launch line, `sh -c` in a sandbox, quotarev.
-priv layer DaemonSourcesLive: DaemonSources needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer DaemonSourcesLive: DaemonSources needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn command(b: bringcore.Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
         bringcore.command(b, prompt, session, cwd, git_dir, home, worker)
     }

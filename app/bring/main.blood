@@ -49,7 +49,15 @@ pub fn main() -> u8 {
                 let (code, out, err) = run_command(["status"], MAIN_BASE, token, false)
                 return main_print(code, out, err)
             },
-            MainRoute.Serve => return serve(home, MAIN_PORT),
+            MainRoute.Serve => {
+                let setup: ServeSetup = match serve_setup(home) {
+                    .Ok(s) => s,
+                    .Err(why) => return main_print(1u8, "", "bring serve: $why"),
+                }
+                provide { DaemonSourcesLive, Daemon(home.clone(), setup.projects.clone()), Api(setup.agent.clone(), setup.owner.clone()) } {
+                    return serve(MAIN_PORT)
+                }
+            },
             MainRoute.Command => {
                 let (code, out, err) = run_command(args, MAIN_BASE, token, color)
                 main_print(code, out, err)

@@ -44,6 +44,8 @@ priv struct DaemonState {
     /// Tasks waiting for or in a merge, and the projects being merged into.
     approving: Vec<str> = []
     landing: Vec<str> = []
+    /// Events a worker thread could not write to the log, so a full disk is not silent.
+    dropped: u64 = 0u64
 }
 
 /// What the daemon needs from the outside world, so a test can answer with a shell script.
@@ -225,20 +227,27 @@ priv fn daemon_start(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str,
 }
 
 /// The only way anything changes: number the event, write it, then fold it in. If the write
-/// fails, nothing changed.
+/// fails, nothing changed. The folder is made first, so a client can write before `start`.
 priv fn daemon_put(mut d: DaemonState, dir: str, kind: bringcore.Kind, chat: str, task: str, text: str, at_ms: i64) needs { std.sys.Fs } fails { CmdError } {
     let e: bringcore.Event = bringcore.Event { seq: d.state.seq + 1u64, at_ms: at_ms, kind: kind, chat: chat.clone(), task: task.clone(), text: text.clone() }
-    try { bringcore.append(dir, e)? } catch {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        bringcore.append(dir, e)?
+    } catch {
         std.sys.IoError { .. } => fail CmdError.Invalid { why: "cannot write the event log" },
     }
     bringcore.apply(mut d.state, e)
     d.log.push(e)
 }
 
-/// `daemon_put` for a worker thread, which has nobody to tell when the disk is full.
+/// `daemon_put` for a worker thread, which has no caller to return the failure to, so it
+/// counts the lost event and carries on.
 priv fn daemon_try_put(mut d: DaemonState, dir: str, kind: bringcore.Kind, chat: str, task: str, text: str, at_ms: i64) needs { std.sys.Fs } {
     try { daemon_put(mut d, dir, kind, chat, task, text, at_ms)? } catch {
-        CmdError.NotFound { .. } | CmdError.Invalid { .. } => (),
+        CmdError.NotFound { .. } | CmdError.Invalid { .. } => {
+            d.dropped += 1u64
+            ()
+        },
     }
 }
 
