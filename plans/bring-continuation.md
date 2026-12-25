@@ -70,6 +70,24 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
 - [x] **phone-serve**. Contract in bring.md, wave 4. The daemon has only `/v1/*` routes,
   so nothing serves `web/` yet. Require `scripts/check app/bring/api.blood 15` with no
   fewer tests than before the card, and `scripts/check app/bring/pages.blood 3`.
+- [ ] **status**. Found by the integrated-gate live proof, not by unit tests.
+  `scripts/prove` status row already fails on main at `8bb6a7c`: `bring status
+  --json` exits 3 because `app/bring/main.blood` provides `http.Client.Host`,
+  whose `http.Client.Live` uses fail-closed `ClientReactorConfig.default()`
+  (`allow_http: false`, `allow_private_ips: false`), so no client reaches the
+  daemon's cleartext loopback base. Reproduce first with the release binary:
+  `blood build app/bring --release -o bring`, then `BRING_BIN="$PWD/bring"
+  scripts/prove --port 7419` and read `FAIL status 0 (run 1 exited 3)`.
+  Fix only the client wiring in `app/bring/main.blood` and its tests, with the
+  configured layers available in `pkg/http` (`ClientReactorConfig` has
+  `with_allow_http` and `with_allow_private_ips`). Require cleartext and private
+  addresses allowed only for the loopback base in use, and every other refusal
+  kept: cleartext to a non-loopback host, a non-loopback dial, and a refused
+  login still behave as today. Require
+  `scripts/check app/bring/main.blood 7` and the status row to pass in
+  `BRING_BIN="$PWD/bring" scripts/prove --port 7419`. Commit as
+  `fix(bring): reach the loopback daemon`. A worker, not the orchestrator,
+  writes this code.
 - [ ] **integrated-gate**. Orchestrator only, on main: the commands under "Verification
   and delivery", plus `node --test web/page_test.mjs` and `scripts/phone_test.sh`.
   `scripts/prove` must show 7 PASS, no FAIL and no SKIP. Rerun once when the machine was
@@ -206,3 +224,21 @@ from the wrong directory. All execution checks above await fresh results.
   ran `blood test core app/bring app/gui` exit 0, 396 passed 0 failed (389
   before). Open gap: phone bytes over the real daemon and Safe-area behaviour
   stay for integrated-gate and the Pixel check.
+- integrated-gate, 2026-12-25, first run on main `8bb6a7c`. Passed: `scripts/
+  vendor` 0, `blood check core app/bring app/gui` 0, `blood lint` 0 (advice
+  only), `blood test` 0 with 396 passed 0 failed, `scripts/install_test.sh` 0
+  with 92 passed, `node --test web/page_test.mjs` 0 with 27 pass 0 fail,
+  `scripts/phone_test.sh` 0 with 50 passed, `blood build app/bring --release
+  -o bring` 0 in 33 s. `BRING_BIN="$PWD/bring" scripts/prove --port 7419`
+  exited 1 with `5 PASS, 2 FAIL, 0 SKIP`: `FAIL status 0 (run 1 exited 3)` and
+  `FAIL kill-restart 0 (task did not reach Running with a worktree within
+  20 s; state "Failed")`. PASS idle, tokens, auth, loopback and second-daemon.
+  The status failure is real and not load: `main.blood` provides
+  `http.Client.Host`, and `http.Client.Live` hardcodes fail-closed
+  `ClientReactorConfig.default()`, so `status` refuses its own cleartext
+  loopback daemon. Card `status` added above. The kill-restart failure needs
+  read-before-write: the first run launched and failed fast (a throwaway
+  `HOME` has no `.claude/.credentials.json`, so `bringcore.prepare` refuses a
+  Claude task), and a kept-home rerun stayed `Queued` because 1-minute load was
+  12.50, above the 12 launch limit. Diagnosis continues at lower load before
+  its card is written.
