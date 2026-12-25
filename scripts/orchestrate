@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Runs the one eco orchestrator as a user unit, so closing a terminal or agent session cannot
+# stop it. It takes its state from plans/bring-continuation.md, so starting again resumes.
+# usage: scripts/orchestrate [--status | --stop | --dry-run | -h]
+set -euo pipefail
+
+prog=scripts/orchestrate
+unit=bring-orch
+model=opendesign/deepseek-v4.1-flash-eco
+systemctl=${BRING_SYSTEMCTL:-systemctl}
+systemd_run=${BRING_SYSTEMD_RUN:-systemd-run}
+opencode=${BRING_OPENCODE:-opencode}
+logs=$HOME/.local/state/bring-continuation
+
+usage() {
+  cat <<END
+usage: $prog [--status | --stop | --dry-run | -h]
+
+  (no flag)  Start the orchestrator. Refuses when one is already running.
+  --status   Show the unit and the newest log.
+  --stop     Stop the orchestrator and its worker. Edits in the worktrees stay.
+  --dry-run  Print the start command and change nothing.
+  -h, --help Show this help.
+
+Environment: BRING_SYSTEMCTL, BRING_SYSTEMD_RUN, BRING_OPENCODE override the commands.
+Exit: 0 done, 1 failed or already running, 2 bad usage.
+
+Example:
+  $prog
+  $prog --status
+END
+}
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+[ $# -le 1 ] || { usage >&2; exit 2; }
+mode=${1:-start}
+case "$mode" in
+  start|--status|--stop|--dry-run) ;;
+  -h|--help) usage; exit 0 ;;
+  *) printf 'error: unknown argument %s\n' "$1" >&2; usage >&2; exit 2 ;;
+esac
+
+# "activating" is the wait between restarts, so it counts as running.
+state=$("$systemctl" --user is-active "$unit" 2>/dev/null || true)
+running=0
+case "$state" in active|activating|deactivating|reloading) running=1 ;; esac
+
+if [ "$mode" = --status ]; then
+  printf 'unit: %s (%s)\n' "$unit" "${state:-unknown}"
+  newest=$(find "$logs" -maxdepth 1 -name 'orchestrator-*.jsonl' 2>/dev/null | sort | tail -1)
+  printf 'log:  %s\n' "${newest:-none}"
+  exit 0
+fi
+if [ "$mode" = --stop ]; then
+  [ "$running" -eq 1 ] || { echo "$unit is not running"; exit 0; }
+  "$systemctl" --user stop "$unit" || die "could not stop $unit"
+  echo "stopped $unit"
+  exit 0
+fi
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=$(command -v "$opencode") || die "opencode is not on PATH"
+log=$logs/orchestrator-$(date +%Y%m%dT%H%M%S).jsonl
+# Four starts are the first run plus three restarts. systemd counts SIGTERM as a clean exit,
+# but that is how the orchestrator was lost before, so it restarts too. --stop never restarts.
+cmd=("$systemd_run" --user --unit="$unit" --description="bring orchestrator (1214-eco)"
+  --working-directory="$root" --setenv=PATH="$PATH" --nice=10
+  -p StandardOutput="append:$log" -p StandardError="append:${log%.jsonl}.stderr"
+  -p Restart=on-failure -p RestartForceExitStatus=SIGTERM -p RestartSec=60
+  -p StartLimitIntervalSec=1d -p StartLimitBurst=4
+  "$bin" run --standalone --format json -m "$model" --title bring-orchestrator
+  "Read prompts/orchestrator.md and do what it says.")
+
+if [ "$mode" = --dry-run ]; then
+  printf '%q ' "${cmd[@]}"; echo
+  exit 0
+fi
+[ "$running" -eq 0 ] || die "$unit is already running (see $prog --status)"
+mkdir -p "$logs" && chmod 700 "$logs"
+# A failed run keeps its unit name until it is reset.
+"$systemctl" --user reset-failed "$unit" 2>/dev/null || true
+"${cmd[@]}" || die "could not start $unit"
+printf 'started %s\nlog: %s\n' "$unit" "$log"

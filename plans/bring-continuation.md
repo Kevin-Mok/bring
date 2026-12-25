@@ -1,6 +1,6 @@
 # Bring continuation through daily use
 
-Finish Pool B with one eco orchestrator and one reusable eco worker. Verify a
+Finish Pool B with one eco orchestrator and one eco worker at a time. Verify a
 reply, queued messages, a sandboxed change and owner approval before daily use.
 Use [the Bring contracts](bring.md) and the local handoff at
 `.harness/bring-daemon/progress.md`. This queue replaces the old swarm order.
@@ -9,16 +9,14 @@ Use [the Bring contracts](bring.md) and the local handoff at
 
 - [x] Inspect main at `6bb429b` and the existing checkouts. The installer is on main.
   Keep the untracked handoff local. Check status in each checkout before edits.
-- Both sessions use `opendesign/deepseek-v4.1-flash-eco`. The orchestrator owns
-  review, integration, progress and pushes. Only the worker edits product code.
-  No other agents. Keep a single worker session across cards and retries.
-- From the main checkout start the worker using `opencode run --standalone
-  --format json -m opendesign/deepseek-v4.1-flash-eco --title bring-worker`
-  with one card brief. Capture its sessionID from JSON, then use `--session ID`
-  without the title for every subsequent brief. Always launch from the same root.
-  Pass the absolute target directory and this plan's absolute path to the worker.
-  Keep logs private under `~/.local/state/bring-continuation/`. Wait for each exit.
-  Do not run the swarm, merge-card cleanup, or fresh per-card sessions.
+- Both use `opendesign/deepseek-v4.1-flash-eco`. The orchestrator owns review,
+  integration, progress and pushes. Only the worker edits product code. No other agents.
+- Start or resume with `scripts/orchestrate`; its instructions are
+  `prompts/orchestrator.md`. It runs as the user unit `bring-orch`, because the first
+  orchestrator ran under another agent session and was stopped by a SIGTERM.
+- Every card and every retry gets a fresh worker session. This replaces the single
+  reused session, which grew to 390k tokens over five cards. This file is the only
+  state a new orchestrator needs. Logs stay in `~/.local/state/bring-continuation/`.
 - Worker reads `prompts/bring-card.md` and the Blood traps. Preserve existing
   edits in place. Never stash, delete a checkout or branch, install services,
   use real credentials in tests, or access personal-context. Stop on ambiguous
@@ -65,15 +63,32 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   keyboard focus, approval sheet and long history. Require
   `scripts/check app/gui/parts.blood 12`. Commit as `feat(gui): add shared parts`.
   Done: `7f9f8f1`, PASS 20 of 12, lint 0 warnings, 18 tests became 20.
-- [ ] **live-proof** at `2a3711f`. Recover untracked `scripts/prove` and
-  `scripts/prove_test.sh`. Require `scripts/prove_test.sh` with at least 14 checks
-  covering both outcomes. Ensure cleanup stops only processes started by the
-  harness. Commit as `test: add the live proof script`.
+- [ ] **live-proof** at `249bb76`, with main merged at `4375bc3`. The worker is done;
+  only review and integration remain. Merge current main, read the diff, and require
+  `scripts/prove_test.sh` to exit 0 with at least 62 passed. Ensure cleanup stops only
+  processes started by the harness.
+- [ ] **phone-serve**. Contract in bring.md, wave 4. The daemon has only `/v1/*` routes,
+  so nothing serves `web/` yet. Require `scripts/check app/bring/api.blood 15` with no
+  fewer tests than before the card, and `scripts/check app/bring/pages.blood 3`.
+- [ ] **integrated-gate**. Orchestrator only, on main: the commands under "Verification
+  and delivery", plus `node --test web/page_test.mjs` and `scripts/phone_test.sh`.
+  `scripts/prove` must show 7 PASS, no FAIL and no SKIP. Rerun once when the machine was
+  busy. A real failure becomes one worker card named after the failing row.
+- [ ] **terminal-check**. Orchestrator only: the release binary in tmux at 160, 90 and
+  50 columns, with a throwaway HOME and port 7419. The layout adapts at each width. After
+  quitting, `stty -a` shows `icanon` and `echo`. Record what each width showed.
+
+## Stop rules
+
+Stop, and write the reason and next action here, when a card fails its check twice, a
+429 persists after one 15-minute wait, ownership of a file is unclear, or every card
+above is ticked. After the last card Kevin takes over: `scripts/install --start`,
+`scripts/phone`, then the Pixel 9 check. Pool C waits for that checkpoint.
 
 ## Verification and delivery
 
 - [ ] For each card the orchestrator checks the diff against the recorded base,
-  reruns the check, and returns any failure to the same worker once with its
+  reruns the check, and returns any failure to a fresh worker once with its
   output. On second failure stop that integration and report evidence. Never
   count an empty diff, skipped check or worker exit alone as a pass.
 - [ ] Integrate one reviewed branch at a time. Keep dirty work intact until its
