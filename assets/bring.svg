@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="bring — however many plans you bring, one ring musters them, written in Blood 0.0.22">
+  <title>bring</title>
+  <rect width="1200" height="300" fill="#090909"/>
+  <!-- ink grain, the paper the site is printed on -->
+  <g fill="#fff3ec" opacity="0.05">
+    <circle cx="40" cy="30" r="1"/><circle cx="120" cy="260" r="1"/><circle cx="210" cy="70" r="1"/>
+    <circle cx="330" cy="280" r="1"/><circle cx="470" cy="40" r="1"/><circle cx="560" cy="250" r="1"/>
+    <circle cx="640" cy="90" r="1"/><circle cx="700" cy="270" r="1"/><circle cx="820" cy="35" r="1"/>
+    <circle cx="900" cy="205" r="1"/><circle cx="980" cy="120" r="1"/><circle cx="1060" cy="255" r="1"/>
+    <circle cx="1140" cy="60" r="1"/><circle cx="1150" cy="190" r="1"/><circle cx="75" cy="150" r="1"/>
+    <circle cx="390" cy="120" r="1"/><circle cx="760" cy="160" r="1"/><circle cx="1010" cy="285" r="1"/>
+  </g>
+  <!-- the ring: one log, crimson on ink -->
+  <g transform="translate(150 150)">
+    <circle r="103" fill="none" stroke="#2a1626" stroke-width="2"/>
+    <circle r="84" fill="none" stroke="#dc1f3a" stroke-width="11"/>
+    <circle r="66" fill="none" stroke="#ff4258" stroke-width="2" opacity="0.75"/>
+    <path d="M-58 -12 a 60 60 0 0 1 116 0" fill="none" stroke="#0a0a0a" stroke-width="4" opacity="0.9"/>
+    <circle r="6" fill="#ffe6a3"/>
+  </g>
+  <!-- wordmark -->
+  <text x="288" y="146" font-family="Anton, Impact, 'Arial Black', 'Helvetica Neue', sans-serif" font-size="112" letter-spacing="3" fill="#fff3ec">BRING</text>
+  <text x="292" y="196" font-family="'IBM Plex Mono', ui-monospace, 'DejaVu Sans Mono', monospace" font-size="27" fill="#ff93ae">bring your ideas — rule your whole ai army</text>
+  <text x="292" y="238" font-family="'IBM Plex Mono', ui-monospace, 'DejaVu Sans Mono', monospace" font-size="19" fill="#c5b0ce">however many plans you bring, one ring musters them. written in blood 0.0.22</text>
+  <!-- stamp -->
+  <g transform="translate(880 56) rotate(-6)">
+    <rect x="0" y="0" width="252" height="58" fill="none" stroke="#ff4258" stroke-width="2" opacity="0.9"/>
+    <text x="126" y="37" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="20" letter-spacing="4" fill="#ff4258">SANDBOXED BY DEFAULT</text>
+  </g>
+  <rect x="0" y="296" width="1200" height="4" fill="#dc1f3a"/>
+</svg>
