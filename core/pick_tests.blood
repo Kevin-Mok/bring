@@ -1,0 +1,185 @@
+/// Tests for `core/pick.blood`.
+namespace bringcore
+
+priv fn pick_quota(lane: Lane, status: Status) -> LaneQuota {
+    LaneQuota { lane: lane, status: status }
+}
+
+/// The brain for one lane entry, or a poison brain that fails the assertions.
+priv fn pick_brain_of(q: Vec<LaneQuota>) -> Brain {
+    let got = pick(q, [], 0u64, 0.0, 0i64)
+    got.unwrap_or(Brain { lane: .Agy, model: "missing", effort: "missing" })
+}
+
+priv fn pick_some(q: Vec<LaneQuota>, running: Vec<Lane>) -> Option<Brain> {
+    pick(q, running, 0u64, 0.0, 0i64)
+}
+
+test "a load above twelve stops every launch" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow), pick_quota(.Codex, .UseNow)]
+    assert pick(q, [], 0u64, 12.5, 0i64).is_none()
+    assert free_slots(q, [], 0u64, 12.5, 0i64) == 0u64
+}
+
+test "a load of exactly twelve still launches" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow)]
+    assert pick(q, [], 0u64, 12.0, 0i64).is_some()
+}
+
+test "quota older than ten minutes stops every launch" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow)]
+    assert pick(q, [], 0u64, 0.0, 600001i64).is_none()
+    assert free_slots(q, [], 0u64, 0.0, 600001i64) == 0u64
+}
+
+test "quota exactly ten minutes old is still used" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow)]
+    assert pick(q, [], 0u64, 0.0, 600000i64).is_some()
+}
+
+test "all lanes throttled gives none" {
+    let q: Vec<LaneQuota> = [
+        pick_quota(.Od, .Throttle), pick_quota(.Codex, .Throttle), pick_quota(.Zai, .Throttle),
+        pick_quota(.Free, .Throttle), pick_quota(.Claude, .Throttle), pick_quota(.Go, .Throttle),
+    ]
+    assert pick(q, [], 0u64, 0.0, 0i64).is_none()
+    assert free_slots(q, [], 0u64, 0.0, 0i64) == 0u64
+}
+
+test "an unknown lane is never picked" {
+    assert pick([pick_quota(.Od, .Unknown)], [], 0u64, 0.0, 0i64).is_none()
+    assert pick([pick_quota(.Codex, .Unknown)], [], 0u64, 0.0, 0i64).is_none()
+    assert pick([pick_quota(.Claude, .Unknown)], [], 0u64, 0.0, 0i64).is_none()
+}
+
+test "use now beats surplus and on pace" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .OnPace), pick_quota(.Codex, .Surplus), pick_quota(.Claude, .UseNow)]
+    let b = pick_brain_of(q)
+    assert b.lane == .Claude
+    assert b.model == "sonnet"
+    assert b.effort == "low"
+}
+
+test "surplus beats on pace" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .OnPace), pick_quota(.Codex, .Surplus)]
+    assert pick_brain_of(q).lane == .Codex
+}
+
+test "codex takes its model from quotarev" {
+    let q: Vec<LaneQuota> = [LaneQuota { lane: .Codex, status: .UseNow, model: "gpt-5.1-codex" }]
+    let b = pick_brain_of(q)
+    assert b.lane == .Codex
+    assert b.model == "gpt-5.1-codex"
+    assert b.effort == ""
+}
+
+test "ties follow the lane table order" {
+    let q: Vec<LaneQuota> = [
+        pick_quota(.Claude, .UseNow), pick_quota(.Codex, .UseNow), pick_quota(.Od, .UseNow),
+    ]
+    let b = pick_brain_of(q)
+    assert b.lane == .Od
+    assert b.model == "opendesign/deepseek-v4.1-flash-eco"
+    assert b.effort == ""
+}
+
+test "a throttled lane is skipped for a usable one" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .Throttle), pick_quota(.Codex, .OnPace)]
+    assert pick_brain_of(q).lane == .Codex
+}
+
+test "other sessions' eco workers take od's slots" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow), pick_quota(.Codex, .OnPace)]
+    let got = pick(q, [], 10u64, 0.0, 0i64)
+    let b = got.unwrap_or(Brain { lane: .Agy, model: "missing", effort: "missing" })
+    assert b.lane == .Codex
+    assert free_slots(q, [], 10u64, 0.0, 0i64) == 2u64
+}
+
+test "codex has two slots" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow), pick_quota(.Codex, .UseNow)]
+    let full: Vec<Lane> = [.Codex, .Codex]
+    let got = pick_some(q, full)
+    let b = got.unwrap_or(Brain { lane: .Agy, model: "missing", effort: "missing" })
+    assert b.lane == .Od
+    assert free_slots(q, full, 0u64, 0.0, 0i64) == 3u64
+}
+
+test "zai has one slot and needs its quota entry" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .OnPace), pick_quota(.Zai, .UseNow)]
+    let b = pick_brain_of(q)
+    assert b.lane == .Zai
+    assert b.model == "zai-coding-plan/glm-5.4"
+    assert b.effort == "low"
+    let missing: Vec<LaneQuota> = [pick_quota(.Od, .Throttle)]
+    assert pick(missing, [], 0u64, 0.0, 0i64).is_none()
+}
+
+test "free has two slots and needs a free pool entry" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .OnPace), pick_quota(.Free, .Surplus)]
+    let b = pick_brain_of(q)
+    assert b.lane == .Free
+    assert b.model == "opencode/deepseek-v4.1-flash-free"
+    assert b.effort == ""
+    let missing: Vec<LaneQuota> = [pick_quota(.Od, .Throttle)]
+    assert pick(missing, [], 0u64, 0.0, 0i64).is_none()
+}
+
+test "claude has one slot" {
+    let q: Vec<LaneQuota> = [pick_quota(.Claude, .UseNow), pick_quota(.Od, .Throttle)]
+    let busy: Vec<Lane> = [.Claude]
+    assert pick_some(q, busy).is_none()
+    assert free_slots(q, busy, 0u64, 0.0, 0i64) == 0u64
+}
+
+test "agy never gets a slot" {
+    let q: Vec<LaneQuota> = [pick_quota(.Agy, .UseNow), pick_quota(.Od, .Throttle)]
+    assert pick(q, [], 0u64, 0.0, 0i64).is_none()
+    assert free_slots(q, [], 0u64, 0.0, 0i64) == 0u64
+}
+
+test "go waits until nothing else fits" {
+    let q: Vec<LaneQuota> = [pick_quota(.Go, .UseNow), pick_quota(.Claude, .OnPace)]
+    assert pick_brain_of(q).lane == .Claude
+}
+
+test "go is picked when nothing else has a slot" {
+    let q: Vec<LaneQuota> = [
+        pick_quota(.Go, .OnPace), pick_quota(.Od, .Throttle), pick_quota(.Codex, .Throttle),
+        pick_quota(.Zai, .Throttle), pick_quota(.Free, .Throttle), pick_quota(.Claude, .Throttle),
+    ]
+    let b = pick_brain_of(q)
+    assert b.lane == .Go
+    assert b.model == "opencode-go/deepseek-v4.1-flash"
+    assert b.effort == ""
+}
+
+test "a mixed set stops at five workers" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow), pick_quota(.Codex, .Surplus), pick_quota(.Claude, .OnPace)]
+    let full: Vec<Lane> = [.Od, .Od, .Od, .Od, .Codex]
+    assert pick_some(q, full).is_none()
+    assert free_slots(q, full, 0u64, 0.0, 0i64) == 0u64
+}
+
+test "all od workers can fill ten slots" {
+    let q: Vec<LaneQuota> = [pick_quota(.Od, .UseNow)]
+    let full: Vec<Lane> = [.Od, .Od, .Od, .Od, .Od, .Od, .Od, .Od, .Od]
+    let got = pick_some(q, full)
+    let b = got.unwrap_or(Brain { lane: .Agy, model: "missing", effort: "missing" })
+    assert b.lane == .Od
+    assert free_slots(q, full, 0u64, 0.0, 0i64) == 1u64
+}
+
+test "free slots count every usable lane" {
+    let q: Vec<LaneQuota> = [
+        pick_quota(.Od, .UseNow), pick_quota(.Codex, .Surplus), pick_quota(.Zai, .Throttle),
+        pick_quota(.Free, .Throttle), pick_quota(.Claude, .OnPace), pick_quota(.Agy, .Surplus),
+        pick_quota(.Go, .Throttle),
+    ]
+    assert free_slots(q, [], 0u64, 0.0, 0i64) == 10u64
+}
+
+test "a lane with no quota entry is not picked" {
+    let q: Vec<LaneQuota> = []
+    assert pick(q, [], 0u64, 0.0, 0i64).is_none()
+}

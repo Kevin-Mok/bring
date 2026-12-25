@@ -2,6 +2,185 @@
 /// The card `lane-pick` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn pick(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> Option<Brain> { .None }
+/// Chooses the lane a new worker should run on, or `.None` when nothing may start.
+/// Lanes marked `Throttle` or `Unknown` are dropped, then `UseNow` beats `Surplus`,
+/// which beats `OnPace`. A tie goes to the lane table order, and `Go` is a last
+/// resort: it is only picked when no other lane can take the job.
+pub fn pick(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> Option<Brain> {
+    if pick_blocked(load1, quota_age_ms) { return .None }
+    let total = running.len()
+    let mixed = pick_mixed(running)
+    let lanes: Vec<Lane> = [.Od, .Codex, .Zai, .Free, .Claude, .Agy]
+    let best_rank = 3u64
+    let best_lane: Option<Lane> = .None
+    for lane in lanes {
+        let rank = pick_rank(q, running, outside_od, total, mixed, lane)
+        let .Some(r) = rank else { continue }
+        if r < best_rank {
+            best_rank = r
+            best_lane = .Some(lane)
+        }
+    }
+    let .Some(lane) = best_lane else {
+        // Nothing else fits, so `go`, the last resort, gets a turn.
+        if pick_rank(q, running, outside_od, total, mixed, .Go).is_none() { return .None }
+        return .Some(pick_brain(.Go, q))
+    }
+    .Some(pick_brain(lane, q))
+}
 
-pub fn free_slots(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> u64 { 0 }
+/// How many more workers may start now, across all lanes.
+/// While every worker is on `od` the machine can fill all ten `od` slots. As soon
+/// as one worker is on another lane the whole set stops at five, so a set that
+/// already holds a non-`od` worker can only grow to five.
+pub fn free_slots(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> u64 {
+    if pick_blocked(load1, quota_age_ms) { return 0u64 }
+    let total = running.len()
+    let mixed = pick_mixed(running)
+    let lanes: Vec<Lane> = [.Od, .Codex, .Zai, .Free, .Claude, .Agy, .Go]
+    let sum = 0u64
+    let od = 0u64
+    for lane in lanes {
+        let n = pick_lane_free(q, running, outside_od, lane)
+        sum += n
+        if lane == .Od { od = n }
+    }
+    let others = sum - od
+    let room = if total >= 5u64 { 0u64 } else { 5u64 - total }
+    if mixed { return std.num.min(sum, room) }
+    let mixed_room = std.num.min(others, room)
+    std.num.max(od, mixed_room)
+}
+
+/// Too much load or quota data that is older than ten minutes stops every launch.
+priv fn pick_blocked(load1: f64, quota_age_ms: i64) -> bool {
+    if load1 > 12.0 { return true }
+    quota_age_ms > 600000i64
+}
+
+priv fn pick_any_non_od(running: Vec<Lane>) -> bool {
+    for lane in running {
+        if lane != .Od { return true }
+    }
+    false
+}
+
+priv fn pick_mixed(running: Vec<Lane>) -> bool { pick_any_non_od(running) }
+
+/// The number of slots a lane may fill at once.
+priv fn pick_cap(lane: Lane) -> u64 {
+    match lane {
+        .Od => 10u64
+        .Codex => 2u64
+        .Zai => 1u64
+        .Free => 2u64
+        .Claude => 1u64
+        .Agy => 0u64
+        .Go => 1u64
+    }
+}
+
+priv fn pick_usable(status: Status) -> bool {
+    match status {
+        .UseNow => true
+        .Surplus => true
+        .OnPace => true
+        .Throttle => false
+        .Unknown => false
+    }
+}
+
+priv fn pick_status_rank(status: Status) -> u64 {
+    match status {
+        .UseNow => 0u64
+        .Surplus => 1u64
+        .OnPace => 2u64
+        .Throttle => 3u64
+        .Unknown => 3u64
+    }
+}
+
+priv fn pick_count(running: Vec<Lane>, lane: Lane) -> u64 {
+    let n = 0u64
+    for l in running {
+        if l == lane { n += 1u64 }
+    }
+    n
+}
+
+/// Quotarev's entry for a lane, when it reported one.
+priv fn pick_status(q: Vec<LaneQuota>, lane: Lane) -> Option<Status> {
+    for i in 0..q.len() {
+        if q[i].lane == lane { return .Some(q[i].status) }
+    }
+    .None
+}
+
+priv fn pick_quota_model(q: Vec<LaneQuota>, lane: Lane) -> str {
+    for i in 0..q.len() {
+        if q[i].lane == lane { return q[i].model.clone() }
+    }
+    ""
+}
+
+/// Free slots on one lane: its cap, less the workers already on it, less other
+/// sessions' eco workers for `od`. A lane with no quota entry or a throttled or
+/// unknown status has no slots.
+priv fn pick_lane_free(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, lane: Lane) -> u64 {
+    let cap = pick_cap(lane)
+    if cap == 0u64 { return 0u64 }
+    let status = pick_status(q, lane)
+    let .Some(st) = status else { return 0u64 }
+    if !pick_usable(st) { return 0u64 }
+    let used = pick_count(running, lane)
+    let left = if used >= cap { 0u64 } else { cap - used }
+    let blocked = if lane == .Od { outside_od } else { 0u64 }
+    if blocked >= left { return 0u64 }
+    left - blocked
+}
+
+/// The preference rank of a lane that can start a worker now, or `.None`.
+/// A new non-`od` worker turns the set mixed, which caps it at five workers.
+priv fn pick_rank(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, total: u64, mixed: bool, lane: Lane) -> Option<u64> {
+    if pick_lane_free(q, running, outside_od, lane) == 0u64 { return .None }
+    let cap_total = if mixed || lane != .Od { 5u64 } else { 10u64 }
+    if total >= cap_total { return .None }
+    let status = pick_status(q, lane)
+    let .Some(st) = status else { return .None }
+    .Some(pick_status_rank(st))
+}
+
+priv fn pick_default_model(lane: Lane) -> str {
+    match lane {
+        .Od => "opendesign/deepseek-v4.1-flash-eco"
+        .Codex => ""
+        .Zai => "zai-coding-plan/glm-5.4"
+        .Free => "opencode/deepseek-v4.1-flash-free"
+        .Claude => "sonnet"
+        .Agy => "gemini-helium-low"
+        .Go => "opencode-go/deepseek-v4.1-flash"
+    }
+}
+
+priv fn pick_default_effort(lane: Lane) -> str {
+    match lane {
+        .Zai => "low"
+        .Claude => "low"
+        .Od => ""
+        .Codex => ""
+        .Free => ""
+        .Agy => ""
+        .Go => ""
+    }
+}
+
+/// The brain a worker starts with. `codex` takes the model quotarev reports, so
+/// its configured model follows the CLI; every other lane uses the plan's table.
+priv fn pick_brain(lane: Lane, q: Vec<LaneQuota>) -> Brain {
+    let model = pick_default_model(lane)
+    if lane == .Codex {
+        let given = pick_quota_model(q, .Codex)
+        if !given.is_empty() { model = given.clone() }
+    }
+    Brain { lane: lane, model: model.clone(), effort: pick_default_effort(lane) }
+}
