@@ -1,0 +1,140 @@
+/// Tests for `core/parse_codex.blood`, using the recorded fixtures.
+namespace bringcore
+
+priv fn codex_t_fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}.jsonl")?.lines()
+}
+
+priv fn codex_t_find(lines: Vec<str>, needle: str) -> str {
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].contains(needle) { return lines[i].clone() }
+        i += 1
+    }
+    ""
+}
+
+/// Parses every line of a fixture and joins the results.
+priv fn codex_t_replay(lines: Vec<str>) -> Vec<Out> {
+    let out: Vec<Out> = []
+    for i in 0..lines.len() {
+        let got: Vec<Out> = codex_line(lines[i].trim())
+        let j: u64 = 0
+        while j < got.len() {
+            out.push(got[j].clone())
+            j += 1
+        }
+    }
+    out
+}
+
+test "thread.started gives its session" {
+    provide { std.sys.SystemFs } {
+        let line = codex_t_find(codex_t_fixture("codex")?, "thread.started")
+        let got = codex_line(line)
+        assert got.len() == 1u64
+        assert got[0] == Out.Session("01a2aa97-fe1b-74f2-aa5a-0ae446b66618")
+    }
+}
+
+test "a finished turn gives usage then done" {
+    provide { std.sys.SystemFs } {
+        let line = codex_t_find(codex_t_fixture("codex")?, "turn.completed")
+        let got = codex_line(line)
+        assert got.len() == 2u64
+        assert got[0] == Out.Usage(46704u64)
+        assert got[1] == Out.Done
+    }
+}
+
+test "turn.failed gives the error, and the bare error line repeats nothing" {
+    provide { std.sys.SystemFs } {
+        let lines = codex_t_fixture("codex_fail")?
+        let got = codex_line(codex_t_find(lines, "turn.failed"))
+        assert got.len() == 1u64
+        assert got[0] == Out.Failed("The 'no-such-model' model is not supported when using Codex with a ChatGPT account.")
+    }
+}
+
+test "the bare error line gives nothing of its own" {
+    provide { std.sys.SystemFs } {
+        let lines = codex_t_fixture("codex_fail")?
+        let got = codex_line(codex_t_find(lines, "{\"type\":\"error\""))
+        assert got.len() == 0u64
+    }
+}
+
+test "warning items give nothing" {
+    provide { std.sys.SystemFs } {
+        let lines = codex_t_fixture("codex")?
+        let got = codex_line(codex_t_find(lines, "\"severity\":\"warning\""))
+        assert got.len() == 0u64
+    }
+}
+
+test "tool_call items give nothing" {
+    provide { std.sys.SystemFs } {
+        let lines = codex_t_fixture("codex")?
+        let got = codex_line(codex_t_find(lines, "\"type\":\"tool_call\""))
+        assert got.len() == 0u64
+    }
+}
+
+test "a completed command becomes one short tool line" {
+    provide { std.sys.SystemFs } {
+        let lines = codex_t_fixture("codex")?
+        let got = codex_line(codex_t_find(lines, "\"exit_code\":0"))
+        assert got.len() == 1u64
+        assert got[0] == Out.Tool("cat note.txt")
+    }
+}
+
+test "a command still running gives nothing" {
+    provide { std.sys.SystemFs } {
+        let lines = codex_t_fixture("codex")?
+        let got = codex_line(codex_t_find(lines, "\"status\":\"in_progress\""))
+        assert got.len() == 0u64
+    }
+}
+
+test "the whole successful fixture becomes one turn" {
+    provide { std.sys.SystemFs } {
+        let got = codex_t_replay(codex_t_fixture("codex")?)
+        assert got.len() == 6u64
+        assert got[0] == Out.Session("01a2aa97-fe1b-74f2-aa5a-0ae446b66618")
+        assert got[1] == Out.Text("I’ll run `cat note.txt` and return its output verbatim.")
+        assert got[2] == Out.Tool("cat note.txt")
+        assert got[3] == Out.Text("hello fixture")
+        assert got[4] == Out.Usage(46704u64)
+        assert got[5] == Out.Done
+    }
+}
+
+test "the failed fixture keeps only the session and the failure" {
+    provide { std.sys.SystemFs } {
+        let got = codex_t_replay(codex_t_fixture("codex_fail")?)
+        assert got.len() == 2u64
+        assert got[0] == Out.Session("01a2aa97-feb2-7791-bc52-10d67d93b4fb")
+        assert got[1] == Out.Failed("The 'no-such-model' model is not supported when using Codex with a ChatGPT account.")
+    }
+}
+
+test "a half line, a banner and an unknown type give nothing" {
+    let got = codex_line("{\"type\":\"thread.started\",\"thread_id\":\"01a")
+    assert got.len() == 0u64
+    let banner = codex_line("Reading additional input from stdin. Close stdin to start the turn.")
+    assert banner.len() == 0u64
+    let unknown = codex_line("{\"type\":\"something.new\",\"value\":1}")
+    assert unknown.len() == 0u64
+}
+
+test "a long command is cut to one short line" {
+    let long: str = ""
+    for i in 0..80 {
+        long.push("x")
+    }
+    let line = "{\"type\":\"item.completed\",\"item\":{\"id\":\"i\",\"type\":\"command_execution\",\"command\":\"/usr/bin/bash -lc '${long}'\",\"status\":\"completed\"}}"
+    let got = codex_line(line)
+    assert got.len() == 1u64
+    assert got[0] == Out.Tool("${long[0..60]}...")
+}
