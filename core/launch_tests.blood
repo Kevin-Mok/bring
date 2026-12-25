@@ -197,3 +197,31 @@ test "settings are bound read-only after the writable state" {
     assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/hooks.json")
     assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/skills")
 }
+
+test "bwrap accepts the flags and keeps its promises" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // Outside /tmp, because the sandbox hides /tmp.
+        let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/var/tmp", "bring-launch")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        for dir in [".ssh", ".config/gh", ".local/state/bring/owner", ".claude", ".cache", "tree", "git/hooks"] {
+            std.sys.Fs.make_dir_all("$home/$dir")?
+        }
+        std.sys.write_text("$home/.ssh/key", "secret")?
+        std.sys.write_text("$home/.local/state/bring/owner/token", "secret")?
+        std.sys.write_text("$home/.claude/settings.json", "{}")?
+        std.sys.write_text("$home/git/config", "")?
+        let cmd = command(Brain { lane: .Claude, model: "m" }, "hi", "", "$home/tree", "$home/git", home, true)
+        let at = cmd.args.index_of("claude") ?? 0
+        let args: Vec<str> = []
+        for i in 0..at { args.push(cmd.args[i].clone()) }
+        args.push("sh")
+        args.push("-c")
+        args.push("cd \"$$0\"; try() { if sh -c \"$$2\" >/dev/null 2>&1; then echo \"$$1 yes\"; else echo \"$$1 no\"; fi; }; try tree 'echo x > tree/f'; try git 'echo x > git/f'; try home 'echo x > f'; try hook 'echo x > git/hooks/h'; try config 'echo x > git/config'; try settings 'echo x > .claude/settings.json'; try key 'cat .ssh/key'; try token 'cat .local/state/bring/owner/token'; try dns 'cat /etc/resolv.conf'; try docker 'test -S /run/docker.sock'")
+        args.push(home)
+        cmd.args = args
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.stderr == ""
+        assert out.stdout == "tree yes\ngit yes\nhome no\nhook no\nconfig no\nsettings no\nkey no\ntoken no\ndns yes\ndocker no\n"
+    }
+}

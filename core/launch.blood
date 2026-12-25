@@ -132,21 +132,23 @@ pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home
     let cmd: std.sys.Command = std.sys.command("bwrap")
     std.sys.arg(mut cmd, "--die-with-parent")
     launch_bind(mut cmd, "--ro-bind", "/")
-    launch_bind(mut cmd, "--dev", "/dev")
-    launch_bind(mut cmd, "--proc", "/proc")
-    launch_bind(mut cmd, "--tmpfs", "/tmp")
+    launch_two(mut cmd, "--dev", "/dev")
+    launch_two(mut cmd, "--proc", "/proc")
+    launch_two(mut cmd, "--tmpfs", "/tmp")
     // A tmpfs over `/run` covers the Docker socket, libvirt and the SSH agent's socket
     // directory in one step that works whether or not libvirt is installed.
-    launch_bind(mut cmd, "--tmpfs", "/run")
-    launch_bind(mut cmd, "--tmpfs", "/run/user")
+    launch_two(mut cmd, "--tmpfs", "/run")
+    launch_two(mut cmd, "--tmpfs", "/run/user")
     // The card asks for libvirt and Docker to be covered by name too. Inside the `/run`
     // tmpfs both paths are writable, so they cannot fail on a machine that lacks them.
-    launch_bind(mut cmd, "--tmpfs", "/run/libvirt")
+    launch_two(mut cmd, "--tmpfs", "/run/libvirt")
     launch_bind_to(mut cmd, "--ro-bind-try", "/dev/null", "/run/docker.sock")
+    // `/etc/resolv.conf` usually points here; without it no agent can reach its provider.
+    launch_bind(mut cmd, "--ro-bind-try", "/run/systemd/resolve")
     // Keys, the GitHub login and the owner token are not the agent's to read or use.
-    launch_bind(mut cmd, "--tmpfs", std.path.join(home, ".ssh"))
-    launch_bind(mut cmd, "--tmpfs", std.path.join(home, ".config/gh"))
-    launch_bind(mut cmd, "--tmpfs", std.path.join(home, ".local/state/bring/owner"))
+    launch_two(mut cmd, "--tmpfs", std.path.join(home, ".ssh"))
+    launch_two(mut cmd, "--tmpfs", std.path.join(home, ".config/gh"))
+    launch_two(mut cmd, "--tmpfs", std.path.join(home, ".local/state/bring/owner"))
     launch_two(mut cmd, "--unsetenv", "SSH_AUTH_SOCK")
 
     let writable: Vec<str> = launch_writable(b, home)
@@ -164,6 +166,9 @@ pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home
     }
     if worker && !git_dir.is_empty() {
         launch_bind(mut cmd, "--bind", git_dir)
+        // Git runs what these name, and it also runs outside the sandbox.
+        launch_bind(mut cmd, "--ro-bind-try", std.path.join(git_dir, "hooks"))
+        launch_bind(mut cmd, "--ro-bind-try", std.path.join(git_dir, "config"))
     }
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
