@@ -106,3 +106,12 @@ test "usage alone still counts and a non-init system line says nothing" {
     assert claude_line("{\"type\":\"system\",\"subtype\":\"other\"}") == []
     assert claude_line("{\"type\":\"system\",\"subtype\":\"init\"}") == []
 }
+
+test "a subagent's messages are left out" {
+    assert claude_line("{\"type\":\"assistant\",\"parent_tool_use_id\":\"toolu_1\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"inner\"}]}}") == []
+}
+
+test "a command of several lines shows its first" {
+    let outs = claude_line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cd a\\nls\"}}]}}")
+    assert outs == [Out.Tool("bash cd a")]
+}

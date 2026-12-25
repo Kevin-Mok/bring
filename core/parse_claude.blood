@@ -34,6 +34,8 @@ priv fn claude_outs(src: [u8]) -> Option<Vec<Out>> fails { std.json.Bad } {
         return .Some(outs)
     }
     if what != "assistant" { return .None }
+    // A subagent's messages are not part of this chat, and its usage is not this context.
+    if !claude_str(root, "parent_tool_use_id")?.is_empty() { return .None }
     claude_assistant(root)?
 }
 
@@ -115,9 +117,10 @@ priv fn claude_detail(input: std.json.Cursor) -> str fails { std.json.Bad } {
     ""
 }
 
-/// At most 100 bytes of detail, so one tool stays one short line.
-priv fn claude_short(s: str) -> str {
-    if s.len() <= 100u64 { return s.clone() }
+/// The first line of the detail, at most 100 bytes, so one tool stays one short line.
+priv fn claude_short(raw: str) -> str {
+    let s: str = raw.trim().split("\n")[0].clone()
+    if s.len() <= 100u64 { return s }
     let cut: u64 = s.floor_char_boundary(97u64)
     let head: str = s[0..cut]
     "$head..."
