@@ -1,0 +1,6 @@
+# pkg/ is vendored from blood v0.0.22 by scripts/vendor; it is not this repository's code.
+pkg/** linguist-vendored
+
+# GitHub's linguist does not know Blood yet. Name it, instead of letting the About bar
+# fall back to whichever language happens to have the most bytes.
+*.blood linguist-language=Blood linguist-detectable=true

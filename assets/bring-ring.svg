@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" role="img" aria-label="bring architecture: four agent CLIs feed a sandboxed runner that appends to one event log, and three clients read it">
+  <title>bring: one log, many clients</title>
+  <rect width="1000" height="560" fill="#090909"/>
+
+  <text x="40" y="52" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="24" letter-spacing="3" fill="#ff93ae">ONE LOG, MANY CLIENTS</text>
+  <text x="40" y="80" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="15" fill="#c5b0ce">the ring is a file. everything else is a client or a feeder.</text>
+
+  <!-- agents -->
+  <text x="40" y="122" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="13" letter-spacing="2" fill="#c5b0ce">FOUR CLIs</text>
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="15" fill="#fff3ec">
+    <rect x="40" y="132" width="170" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="56" y="160">claude -p</text>
+    <rect x="40" y="186" width="170" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="56" y="214">codex exec</text>
+    <rect x="40" y="240" width="170" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="56" y="268">opencode run</text>
+    <rect x="40" y="294" width="170" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="56" y="322">agy-runner</text>
+  </g>
+
+  <!-- agents to runner -->
+  <g stroke="#c5b0ce" stroke-width="1.5" fill="#c5b0ce">
+    <line x1="212" y1="154" x2="262" y2="200"/>
+    <line x1="212" y1="208" x2="262" y2="222"/>
+    <line x1="212" y1="262" x2="262" y2="272"/>
+    <line x1="212" y1="316" x2="262" y2="310"/>
+    <path d="M262 200 l-9 3 l4 -8 z"/><path d="M262 222 l-9 3 l4 -8 z"/>
+    <path d="M262 272 l-9 3 l4 -8 z"/><path d="M262 310 l-9 3 l4 -8 z"/>
+  </g>
+
+  <!-- runner -->
+  <rect x="270" y="170" width="210" height="196" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace" fill="#fff3ec">
+    <text x="286" y="202" font-size="17">runner + check</text>
+    <text x="286" y="228" font-size="12" fill="#c5b0ce">bwrap, own worktree</text>
+    <text x="286" y="250" font-size="12" fill="#c5b0ce">logins and owner token</text>
+    <text x="286" y="268" font-size="12" fill="#c5b0ce">masked, /run tmpfs</text>
+    <text x="286" y="296" font-size="12" fill="#c5b0ce">stream, stop, stderr tail</text>
+    <text x="286" y="330" font-size="12" fill="#ff93ae">opencode --standalone</text>
+  </g>
+
+  <!-- runner to ring -->
+  <g stroke="#ff4258" stroke-width="2" fill="#ff4258">
+    <line x1="482" y1="256" x2="532" y2="256"/>
+    <path d="M532 256 l-10 4 l0 -8 z"/>
+  </g>
+
+  <!-- the ring -->
+  <rect x="540" y="170" width="240" height="196" fill="#2a1626" stroke="#dc1f3a" stroke-width="3"/>
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace">
+    <text x="558" y="206" font-size="20" fill="#fff3ec">events.jsonl</text>
+    <text x="558" y="232" font-size="13" letter-spacing="2" fill="#ff93ae">THE RING</text>
+    <text x="558" y="262" font-size="12" fill="#c5b0ce">append, then apply</text>
+    <text x="558" y="282" font-size="12" fill="#c5b0ce">a failed write is a no-op</text>
+    <text x="558" y="310" font-size="12" fill="#c5b0ce">replayed on every start</text>
+    <text x="558" y="338" font-size="12" fill="#ffe6a3">kill -9 costs a restart</text>
+  </g>
+  <g transform="translate(742 196)">
+    <circle r="13" fill="none" stroke="#ff4258" stroke-width="3"/>
+    <circle r="6" fill="none" stroke="#ff93ae" stroke-width="1.5"/>
+  </g>
+
+  <!-- ring to clients -->
+  <g stroke="#c5b0ce" stroke-width="1.5" fill="#c5b0ce">
+    <line x1="782" y1="230" x2="822" y2="200"/>
+    <line x1="782" y1="262" x2="822" y2="262"/>
+    <line x1="782" y1="294" x2="822" y2="324"/>
+    <path d="M822 200 l-9 2 l3 -8 z"/><path d="M822 262 l-9 2 l3 -8 z"/>
+    <path d="M822 324 l-9 2 l3 -8 z"/>
+  </g>
+
+  <!-- clients -->
+  <text x="832" y="122" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="13" letter-spacing="2" fill="#c5b0ce">CLIENTS</text>
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="14" fill="#fff3ec">
+    <rect x="832" y="148" width="148" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="846" y="176">bring (tui)</text>
+    <rect x="832" y="218" width="148" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="846" y="246">bring-gui</text>
+    <rect x="832" y="288" width="148" height="44" fill="#0a0a0a" stroke="#2a1626" stroke-width="1.5"/>
+    <text x="846" y="316">phone page</text>
+  </g>
+
+  <!-- footnotes -->
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="13" fill="#c5b0ce">
+    <text x="40" y="404">bring serve · 127.0.0.1:7410 · the only listener</text>
+    <text x="40" y="432">401 with no token · 403 when the agent token calls /v1/approve</text>
+    <text x="40" y="460">approve merges one worktree, once, after its check passed</text>
+  </g>
+
+  <g transform="translate(600 458) rotate(-4)">
+    <rect x="0" y="0" width="300" height="46" fill="none" stroke="#ff4258" stroke-width="2" opacity="0.9"/>
+    <text x="150" y="30" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="16" letter-spacing="3" fill="#ff4258">ONE KEYPRESS BEFORE MERGE</text>
+  </g>
+  <rect x="0" y="556" width="1000" height="4" fill="#dc1f3a"/>
+</svg>
