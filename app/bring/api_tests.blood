@@ -378,6 +378,63 @@ test "an empty token never matches an empty token file" {
     }
 }
 
+test "the five phone page files answer without a token" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        provide { std.sys.SystemFs, std.sys.SystemEnv } {
+            let pages: Vec<(str, str, str)> = [
+                ("/", "index.html", "text/html; charset=utf-8"),
+                ("/app.js", "app.js", "text/javascript; charset=utf-8"),
+                ("/style.css", "style.css", "text/css; charset=utf-8"),
+                ("/manifest.json", "manifest.json", "application/manifest+json; charset=utf-8"),
+                ("/icon.svg", "icon.svg", "image/svg+xml"),
+            ]
+            for page_id in pages {
+                let r: http.ClientResponse = api_tests_req(http.Method.Get, page_id.0.clone(), "", "")?
+                assert r.status == 200u16
+                assert r.header("content-type") == Option.Some(page_id.2.clone())
+                let file: str = std.sys.Fs.read_text("web/${page_id.1}")?
+                assert api_tests_body(r) == file
+            }
+            assert ApiFakeCtl.sends() == 0u64
+        }
+    }
+}
+
+test "pages load without a token while the API still refuses one" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(http.Method.Get, "/", "", "")?.status == 200u16
+        assert api_tests_req(http.Method.Get, "/v1/state", "", "")?.status == 401u16
+        assert api_tests_req(http.Method.Get, "/v1/state", "not-a-token", "")?.status == 401u16
+        assert api_tests_req(
+            http.Method.Post, "/v1/approve", "agent-1", "{\"task\":\"t-1\"}"
+        )?.status == 403u16
+        assert ApiFakeCtl.sends() == 0u64
+    }
+}
+
+test "no other path is served from disk" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let elsewhere: Vec<str> = [
+            "/index.html",
+            "/page_test.mjs",
+            "/../prompts/cto.md",
+            "/web/index.html",
+            "/favicon.ico",
+            "/nope",
+        ]
+        for path in elsewhere {
+            let r: http.ClientResponse = api_tests_req(http.Method.Get, path.clone(), "", "")?
+            assert r.status == 404u16
+            assert !api_tests_body(r).contains("You are the CTO")
+            assert !api_tests_body(r).contains("node --test")
+            // The owner token must not turn a request into a file read either.
+            assert api_tests_req(http.Method.Get, path.clone(), "owner-1", "")?.status == 404u16
+        }
+        assert api_tests_req(http.Method.Post, "/app.js", "owner-1", "")?.status == 405u16
+        assert ApiFakeCtl.sends() == 0u64
+    }
+}
+
 test "adding and removing a project is owner only" {
     provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
         let body: str = "{\"name\":\"demo\",\"path\":\"/srv/demo\",\"mode\":\"Pr\",\"merge\":\"Ask\",\"autopilot\":true}"

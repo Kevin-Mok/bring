@@ -25,6 +25,14 @@ priv const API_READ: u32 = 13u32
 priv const API_PROJECT: u32 = 14u32
 priv const API_PROJECT_REMOVE: u32 = 15u32
 
+// The page loads before it can read a token, so these five GETs need none. They hold no
+// private data: they are the files in `pages.blood`, never a path on disk.
+priv const API_PAGE_INDEX: u32 = 16u32
+priv const API_PAGE_APP: u32 = 17u32
+priv const API_PAGE_STYLE: u32 = 18u32
+priv const API_PAGE_MANIFEST: u32 = 19u32
+priv const API_PAGE_ICON: u32 = 20u32
+
 /// A new ID: `{"id":"..."}`.
 @derive(std.Json)
 priv struct ApiId { id: str }
@@ -104,6 +112,23 @@ priv fn api_role(req: http.Request, agent: str, owner: str) -> ApiRole {
     }
 }
 
+/// Whether route `id` is one of the five phone page files.
+priv fn api_is_page(id: u32) -> bool {
+    id >= API_PAGE_INDEX && id <= API_PAGE_ICON
+}
+
+/// The exact bytes and content type of `path`'s page, or `404` when it is not one of the five.
+/// `pages.blood` answers from the program, so no request can name a file on disk.
+priv fn api_page(path: str) -> http.Response {
+    match page(path) {
+        .Some(p) => {
+            let body: Vec<u8> = std.bytes.of_str(p.body)
+            http.Response.bytes(200u16, move body).with_content_type(p.content_type)
+        },
+        .None => http.Response.status(404u16),
+    }
+}
+
 /// The `since` query value, or `0` when it is absent or not a number.
 priv fn api_since(raw: str) -> u64 {
     let pairs: Vec<(str, str)> = try {
@@ -153,11 +178,21 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
         b.add(http.Method.Post, "/v1/pause", API_PAUSE)?
         b.add(http.Method.Post, "/v1/project", API_PROJECT)?
         b.add(http.Method.Post, "/v1/project/remove", API_PROJECT_REMOVE)?
+        b.add(http.Method.Get, "/", API_PAGE_INDEX)?
+        b.add(http.Method.Get, "/app.js", API_PAGE_APP)?
+        b.add(http.Method.Get, "/style.css", API_PAGE_STYLE)?
+        b.add(http.Method.Get, "/manifest.json", API_PAGE_MANIFEST)?
+        b.add(http.Method.Get, "/icon.svg", API_PAGE_ICON)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) {
             return res
+        }
+        let rid: u32 = req.route_id()
+        if api_is_page(rid) {
+            let path: str = std.bytes.to_str(req.path()) ?? ""
+            return api_page(path)
         }
         let role: ApiRole = api_role(req, agent, owner)
         if role is .Nobody {
@@ -166,7 +201,6 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
         if req.body_bytes().len() > API_MAX_BODY {
             return http.Response.status(413u16)
         }
-        let rid: u32 = req.route_id()
         let owner_call: bool = rid == API_ARCHIVE || rid == API_READ || rid == API_BRAIN || rid == API_APPROVE || rid == API_PAUSE
             // A project names a folder agents may write to.
             || rid == API_PROJECT || rid == API_PROJECT_REMOVE

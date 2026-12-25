@@ -1,0 +1,64 @@
+/// Tests for the `phone-serve` card: the five phone page files the daemon holds in the program.
+namespace bring
+
+/// Each served path, its `web/` file and the content type it answers. One list, so a test
+/// cannot pass with a path that another test does not see.
+priv fn pages_tests_paths() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = Vec.new()
+    out.push(("/", "index.html", "text/html; charset=utf-8"))
+    out.push(("/app.js", "app.js", "text/javascript; charset=utf-8"))
+    out.push(("/style.css", "style.css", "text/css; charset=utf-8"))
+    out.push(("/manifest.json", "manifest.json", "application/manifest+json; charset=utf-8"))
+    out.push(("/icon.svg", "icon.svg", "image/svg+xml"))
+    out
+}
+
+test "each page path holds its web file byte for byte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for page_id in pages_tests_paths() {
+            match page(page_id.0.clone()) {
+                .Some(found) => {
+                    let file: str = std.sys.Fs.read_text("web/${page_id.1}")?
+                    assert found.body.len() == file.len()
+                    assert found.body == file
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "each page path has its content type" {
+    for page_id in pages_tests_paths() {
+        match page(page_id.0.clone()) {
+            .Some(found) => assert found.content_type == page_id.2,
+            .None => assert false,
+        }
+    }
+}
+
+test "the pages keep the file's final newline" {
+    for page_id in pages_tests_paths() {
+        match page(page_id.0.clone()) {
+            .Some(found) => assert found.body.ends_with("\n"),
+            .None => assert false,
+        }
+    }
+}
+
+test "only the five exact paths are pages" {
+    let elsewhere: Vec<str> = [
+        "",
+        "/index.html",
+        "/page_test.mjs",
+        "/../prompts/cto.md",
+        "/web/index.html",
+        "/v1/state",
+        "/app.js/",
+        "/APP.JS",
+        "/nope",
+    ]
+    for path in elsewhere {
+        assert page(path).is_none()
+    }
+}
