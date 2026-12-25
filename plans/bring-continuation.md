@@ -31,7 +31,7 @@ Run each check in its named checkout under `.worktrees/bring-<card>`. Export
 `PATH="$HOME/.blood/bin:$PATH"` and `BLOOD_CC="$PWD/scripts/cc"` there.
 Keep the existing interfaces in bring.md. Preserve all assertions and thresholds.
 
-- [ ] **daemon-loop** at `597e414`. Keep the unfinished changes to
+- [x] **daemon-loop** at `597e414`. Keep the unfinished changes to
   `app/bring/{daemon_tests,main,serve}.blood`. Reproduce with
   `scripts/check app/bring/daemon.blood 18` here. Fix the redundant collection,
   join each fork before propagating a stop error, clone reused task IDs and use
@@ -40,6 +40,8 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   unread count, one queued turn, cancellation, retry, restart, rate limits,
   refused delivery and exactly one approved merge. Require PASS with at least 18.
   Commit as `fix(daemon): finish asynchronous turns and task checks`.
+  Done: 9539fd2, PASS 30 of 18 after Claude's three dirty files were kept.
+  Both sessions reproduced `6 definition(s) refused` at `597e414` first.
 - [ ] **tui-join** in the daemon checkout. Commits `597e414` and `eb3df8d`
   have the same stable patch ID. Keep the first and leave the other branch alone.
   Run `scripts/check app/bring/ui.blood 12` and test main routing. In
@@ -91,3 +93,22 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
 Initial inspection confirmed the duplicate patch and both interrupted workers'
 files. The previous session reported six compile refusals. Its final check ran
 from the wrong directory. All execution checks above await fresh results.
+
+- daemon-loop, 2026-12-24. Orchestrator reproduced the failure in the right
+  checkout: `./scripts/check app/bring/daemon.blood 18` exit 1, `error: 6
+  definition(s) refused` (`.collect` :171, `turn` not consumed :589 and :617,
+  `tid` moved twice :643 and :675, `Fs.remove_file` :786). Worker session
+  `ses_d54d5fe4cffeizWu4JxYxi9G9F` fixed each site in place, plus a runtime
+  failure found by test: the event log folder did not exist before `start()`,
+  so `daemon_put` now makes it first, and a worker-thread write failure counts
+  `DaemonState.dropped` instead of swallowing it. Orchestrator review: diff is
+  four files, no test removed or weakened, 21 tests became 30, and the old
+  "each message gets its own answer" expectation was replaced by the contract's
+  single queued turn (asserts exactly 2 `TurnDone` and one shared prompt).
+  Merge, then check: `PASS app/bring/daemon.blood 30 tests` exit 0. Integrated
+  candidate: `scripts/vendor` 0, `blood check core app/bring app/gui` 0,
+  `blood test core app/bring app/gui` 0 (367 passed, 0 failed). Gap: `blood
+  lint core app/bring app/gui` exit 1 with 12 warnings and 0 errors (advice
+  level is tolerated by `scripts/check`), mostly `sleep_in_test` in this card's
+  own tests and `unused_closure_param` plus `empty_catch_swallow` in Claude's
+  `serve.blood`. Held open for the lint gate before daily use.
