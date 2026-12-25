@@ -1,4 +1,4 @@
-![bring — seven lanes, one log to bind them, written in Blood 0.0.22](assets/bring.svg)
+![bring — seven lesser rings, one to bind them, written in Blood 0.0.22](assets/bring.svg)
 
 # bring
 
@@ -6,10 +6,10 @@
 
 ### Bring your ideas. Rule your agents with one ring.
 
-*Seven lanes, one log to bind them — and the ring is a file.*
+*Seven lesser rings, one to bind them — and that ring is a file.*
 
 ![The bring phone page: a CTO chat with a project badge, streamed replies, a tool call, the model menu and the composer](assets/bring-phone-chat.png)
-*The ring in your pocket: same chats, same log, same approvals — one HTML page, no app store.*
+*The ring in your pocket: same chats, same ring, same approvals — one HTML page, no app store.*
 
 **You are the scheduler. That is the bug.** Seven quota lanes, four agent CLIs, a dozen worktrees,
 and one human deciding what runs next, which session said what, and whether to merge on vibes.
@@ -17,12 +17,11 @@ and one human deciding what runs next, which session said what, and whether to m
 one short CTO chat per topic, and folds every action into a single append-only log — the ring — so
 the terminal, the window and your phone can never disagree.
 
-*Seven lanes. One log to bind them.* Every layer is
-[Blood](https://github.com/anomalyco/blood) 0.0.22 — a language with four releases in its first
-three days, effect rows, linear values and its own renderer. That is why the suites replay
-recorded agent output instead of burning your quota on a model, every turn runs inside `bwrap`,
-and nothing merges without your keypress. The ink and crimson on this page are Blood's own
-palette, not a mood board.
+Every layer is [Blood](https://github.com/anomalyco/blood) 0.0.22 — a language with four releases
+in its first three days, effect rows, linear values and its own renderer. That is why the suites
+replay recorded agent output instead of burning your quota on a model, every turn runs inside
+`bwrap`, and nothing merges without your keypress. The ink and crimson on this page are Blood's
+own palette, not a mood board.
 
 - **One ring, many clients.** The truth is one file, `~/.local/state/bring/events.jsonl`. State folds
   from it on every start, every change is `append` then `apply`, and a failed write changes nothing —
@@ -36,7 +35,7 @@ palette, not a mood board.
 ## Table of contents
 
 - [Tech Stack And Why Chosen](#tech-stack-and-why-chosen)
-- [The ring: one log, many clients](#the-ring-one-log-many-clients)
+- [The ring: one truth, many clients](#the-ring-one-truth-many-clients)
 - [Build and install](#build-and-install)
 - [Summoning, day to day](#summoning-day-to-day)
 - [Commands, nothing hidden](#commands-nothing-hidden)
@@ -58,7 +57,7 @@ palette, not a mood board.
 | **Bash harness scripts** | `scripts/` | `check`, `vendor`, `install`, `phone`, `prove` are plain bash with temporary homes and fake binaries: no service installed in tests, no real credentials, no network. |
 | **systemd user service** | `scripts/install`, `scripts/bring.service` | `Restart=on-failure` with `KillMode=mixed` keeps one daemon alive across crashes without `sudo` and without sandbox flags that would break the agents' own `bwrap`. |
 
-## The ring: one log, many clients
+## The ring: one truth, many clients
 
 `bring` is the verb; the ring is the log. You bring the idea, the ring picks the lane that runs it,
 and one keypress lands it — that is the whole loop, and every part of it is a line in one file.
