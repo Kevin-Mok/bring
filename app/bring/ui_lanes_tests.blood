@@ -1,0 +1,270 @@
+/// Tests for the lanes card: quota rows, the inbox and approval.
+namespace bring
+
+priv fn lanes_test_quota(lane: bringcore.Lane, status: bringcore.Status) -> bringcore.LaneQuota {
+    bringcore.LaneQuota { lane: lane, status: status, model: "m" }
+}
+
+priv fn lanes_test_task(
+    id: str,
+    title: str,
+    project: str,
+    state: bringcore.TaskState,
+    lane: Option<bringcore.Lane>,
+    note: str,
+) -> bringcore.Task {
+    bringcore.Task {
+        id: id.clone(),
+        chat: "",
+        project: project.clone(),
+        title: title.clone(),
+        brief: "",
+        check: "true",
+        state: state,
+        lane: lane,
+        note: note.clone(),
+    }
+}
+
+priv fn lanes_test_snap(lanes: Vec<bringcore.LaneQuota>, tasks: Vec<bringcore.Task>) -> Snapshot {
+    Snapshot { state: bringcore.State { tasks: tasks.clone() }, lanes: lanes.clone() }
+}
+
+priv fn lanes_test_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+priv fn lanes_test_release(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_RELEASE }
+}
+
+priv fn lanes_test_run(snap: Snapshot, w: Lanes, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    app.draw { mut v => lanes_draw(w, snap, true, mut v) }
+    app
+}
+
+test "lanes_lists_every_lane_in_table_order_with_status_and_slots" {
+    let lanes = Vec.new<bringcore.LaneQuota>()
+    lanes.push(lanes_test_quota(.Go, .OnPace))
+    lanes.push(lanes_test_quota(.Od, .UseNow))
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("t1", "a", "fondly", .Running, .Some(.Od), ""))
+    tasks.push(lanes_test_task("t2", "b", "fondly", .Checking, .Some(.Od), ""))
+    let snap = lanes_test_snap(lanes, tasks)
+    let app = lanes_test_run(snap, Lanes {}, 40u16, 12u16)
+    assert app.contains("LANES")
+    let od = app.row(1u64)
+    assert std.text.contains(od, "od")
+    assert std.text.contains(od, "push")
+    assert std.text.contains(od, "2/10")
+    let go = app.row(2u64)
+    assert std.text.contains(go, "go")
+    assert std.text.contains(go, "pace")
+    assert std.text.contains(go, "0/1")
+}
+
+test "lanes_status_words_cover_every_status" {
+    let lanes = Vec.new<bringcore.LaneQuota>()
+    lanes.push(lanes_test_quota(.Od, .UseNow))
+    lanes.push(lanes_test_quota(.Codex, .Surplus))
+    lanes.push(lanes_test_quota(.Zai, .OnPace))
+    lanes.push(lanes_test_quota(.Free, .Throttle))
+    lanes.push(lanes_test_quota(.Claude, .Unknown))
+    let snap = lanes_test_snap(lanes, Vec.new<bringcore.Task>())
+    let app = lanes_test_run(snap, Lanes {}, 40u16, 12u16)
+    assert std.text.contains(app.row(1u64), "push")
+    assert std.text.contains(app.row(2u64), "use")
+    assert std.text.contains(app.row(3u64), "pace")
+    assert std.text.contains(app.row(4u64), "stop")
+    assert std.text.contains(app.row(5u64), "?")
+}
+
+test "lanes_slots_count_only_workers_using_that_lane" {
+    let lanes = Vec.new<bringcore.LaneQuota>()
+    lanes.push(lanes_test_quota(.Od, .UseNow))
+    lanes.push(lanes_test_quota(.Codex, .UseNow))
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("a", "a", "", .Running, .Some(.Od), ""))
+    tasks.push(lanes_test_task("b", "b", "", .Checking, .Some(.Od), ""))
+    tasks.push(lanes_test_task("c", "c", "", .Running, .Some(.Codex), ""))
+    tasks.push(lanes_test_task("d", "d", "", .Queued, .Some(.Od), ""))
+    tasks.push(lanes_test_task("e", "e", "", .Ready, .Some(.Od), "done"))
+    let snap = lanes_test_snap(lanes, tasks)
+    let app = lanes_test_run(snap, Lanes {}, 40u16, 12u16)
+    assert std.text.contains(app.row(1u64), "2/10")
+    assert std.text.contains(app.row(2u64), "1/2")
+}
+
+test "lanes_inbox_shows_only_finished_work_needing_the_owner" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("m1", "Gone already", "fondly", .Merged, .None, ""))
+    tasks.push(lanes_test_task("r1", "Sidebar fix", "fondly", .Ready, .Some(.Od), "3 files changed"))
+    tasks.push(lanes_test_task("f1", "Broken build", "ranger", .Failed, .None, "check exited 1"))
+    tasks.push(lanes_test_task("b1", "Still busy", "fondly", .Running, .Some(.Od), ""))
+    tasks.push(lanes_test_task("q1", "Still queued", "fondly", .Queued, .None, ""))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let app = lanes_test_run(snap, Lanes {}, 40u16, 12u16)
+    assert app.contains("INBOX 2")
+    assert std.text.contains(app.row(4u64), "Sidebar fix")
+    assert std.text.contains(app.row(5u64), "Broken build")
+    assert !app.contains("Gone already")
+    assert !app.contains("Still busy")
+    assert !app.contains("Still queued")
+}
+
+test "lanes_empty_state_says_so" {
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), Vec.new<bringcore.Task>())
+    let app = lanes_test_run(snap, Lanes {}, 40u16, 12u16)
+    assert app.contains("no lane data")
+    assert app.contains("INBOX 0")
+    assert app.contains("inbox empty")
+}
+
+test "lanes_selection_moves_with_clamp_and_is_kept_by_id" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "One", "", .Ready, .Some(.Od), "1 file changed"))
+    tasks.push(lanes_test_task("r2", "Two", "", .Ready, .Some(.Od), "2 files changed"))
+    tasks.push(lanes_test_task("f1", "Three", "", .Failed, .None, "check exited 1"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes {}
+    let _ = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_DOWN))
+    assert w.selected == "r1"
+    let _ = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_DOWN))
+    assert w.selected == "r2"
+    let _ = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_UP))
+    assert w.selected == "r1"
+    let _ = lanes_key(mut w, snap, lanes_test_key('j'))
+    assert w.selected == "r2"
+    let _ = lanes_key(mut w, snap, lanes_test_key('k'))
+    assert w.selected == "r1"
+    let _ = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_UP))
+    assert w.selected == "r1"
+}
+
+test "lanes_selection_kept_by_id_across_reorder" {
+    let first = Vec.new<bringcore.Task>()
+    first.push(lanes_test_task("r1", "One", "", .Ready, .Some(.Od), "1 file changed"))
+    first.push(lanes_test_task("r2", "Two", "", .Ready, .Some(.Od), "2 files changed"))
+    first.push(lanes_test_task("f1", "Three", "", .Failed, .None, "check exited 1"))
+    let snap_first = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), first)
+    let w = Lanes { selected: "r1" }
+    let _ = lanes_key(mut w, snap_first, lanes_test_key(terminal.KEY_DOWN))
+    assert w.selected == "r2"
+    let second = Vec.new<bringcore.Task>()
+    second.push(lanes_test_task("r2", "Two", "", .Ready, .Some(.Od), "2 files changed"))
+    second.push(lanes_test_task("r1", "One", "", .Ready, .Some(.Od), "1 file changed"))
+    second.push(lanes_test_task("f1", "Three", "", .Failed, .None, "check exited 1"))
+    let snap_second = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), second)
+    let w2 = Lanes { selected: "r1" }
+    let _ = lanes_key(mut w2, snap_second, lanes_test_key(terminal.KEY_DOWN))
+    assert w2.selected == "f1"
+}
+
+test "lanes_a_opens_confirm_with_title_and_diff_summary" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "Sidebar fix", "fondly", .Ready, .Some(.Od), "3 files changed"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes {}
+    let msg = lanes_key(mut w, snap, lanes_test_key('a'))
+    assert msg.is_none()
+    assert w.confirm == "r1"
+    let app = lanes_test_run(snap, w, 40u16, 12u16)
+    assert app.contains("approve")
+    assert app.contains("Sidebar fix")
+    assert app.contains("3 files changed")
+    assert app.contains("enter approve")
+}
+
+test "lanes_enter_opens_confirm_too" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "Sidebar fix", "fondly", .Ready, .Some(.Od), "3 files changed"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes {}
+    let _ = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_ENTER))
+    assert w.confirm == "r1"
+}
+
+test "lanes_confirm_enter_approves_ready_task" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "Sidebar fix", "fondly", .Ready, .Some(.Od), "3 files changed"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes { confirm: "r1" }
+    let msg = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_ENTER))
+    assert msg == .Some(Msg.Send { cmd: Cmd.Approve { task: "r1" } })
+    assert w.confirm == ""
+}
+
+test "lanes_confirm_shows_reason_and_cannot_approve_a_failed_task" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("f1", "Broken build", "ranger", .Failed, .None, "check exited 1"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes { confirm: "f1" }
+    let app = lanes_test_run(snap, w, 40u16, 12u16)
+    assert app.contains("Broken build")
+    assert app.contains("check exited 1")
+    assert app.contains("esc close")
+    let msg = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_ENTER))
+    assert msg.is_none()
+    assert w.confirm == ""
+}
+
+test "lanes_escape_cancels_confirm" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "Sidebar fix", "fondly", .Ready, .Some(.Od), "3 files changed"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes { confirm: "r1" }
+    let msg = lanes_key(mut w, snap, lanes_test_key(terminal.KEY_ESCAPE))
+    assert msg.is_none()
+    assert w.confirm == ""
+}
+
+test "lanes_a_with_an_empty_inbox_does_nothing" {
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), Vec.new<bringcore.Task>())
+    let w = Lanes {}
+    let msg = lanes_key(mut w, snap, lanes_test_key('a'))
+    assert msg.is_none()
+    assert w.confirm == ""
+    assert w.selected == ""
+}
+
+test "lanes_ignores_non_key_and_key_release" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "Sidebar fix", "fondly", .Ready, .Some(.Od), "3 files changed"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes { selected: "r1" }
+    let _ = lanes_key(mut w, snap, terminal.Event.Focus { gained: true })
+    assert w.selected == "r1"
+    let msg = lanes_key(mut w, snap, lanes_test_release('a'))
+    assert msg.is_none()
+    assert w.confirm == ""
+}
+
+test "lanes_many_inbox_tasks_keep_the_selection_on_screen" {
+    let tasks = Vec.new<bringcore.Task>()
+    for i in 0..12u64 {
+        tasks.push(lanes_test_task("r$i", "Work $i", "fondly", .Ready, .Some(.Od), "1 file changed"))
+    }
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let app = lanes_test_run(snap, Lanes { selected: "r10" }, 40u16, 12u16)
+    assert app.contains("Work 10")
+    assert !app.contains("Work 0")
+    assert app.contains("INBOX 12")
+}
+
+test "lanes_long_diff_is_cut_to_the_overlay_and_stays_on_screen" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task(
+        "r1",
+        "A task with a long title that does not fit the overlay at all",
+        "fondly",
+        .Ready,
+        .Some(.Od),
+        "10 files changed\nsrc/a.blood | 12 +\nsrc/b.blood | 3 -\nmore",
+    ))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let app = lanes_test_run(snap, Lanes { confirm: "r1" }, 40u16, 12u16)
+    assert app.contains("10 files changed")
+    assert app.contains("enter approve")
+}
+

@@ -6,6 +6,314 @@ namespace bring
 @derive(Eq, Show)
 pub struct Lanes { selected: str = "", confirm: str = "" }
 
-pub fn lanes_draw(w: Lanes, snap: Snapshot, focused: bool, mut v: tui.View<Msg>) { () }
+/// Lowercase name of a lane, as the command line and the sketch write it.
+priv fn lanes_name(lane: bringcore.Lane) -> str {
+    match lane {
+        .Od => "od",
+        .Codex => "codex",
+        .Zai => "zai",
+        .Free => "free",
+        .Claude => "claude",
+        .Agy => "agy",
+        .Go => "go",
+    }
+}
 
-pub fn lanes_key(mut w: Lanes, snap: Snapshot, ev: terminal.Event) -> Option<Msg> { .None }
+/// One word for how a lane is doing; `?` means no quota data at all.
+priv fn lanes_word(status: bringcore.Status) -> str {
+    match status {
+        .UseNow => "push",
+        .Surplus => "use",
+        .OnPace => "pace",
+        .Throttle => "stop",
+        .Unknown => "?",
+    }
+}
+
+/// How many workers a lane may run at once, from the plan's lane table.
+priv fn lanes_slots(lane: bringcore.Lane) -> u64 {
+    match lane {
+        .Od => 10u64,
+        .Codex => 2u64,
+        .Zai => 1u64,
+        .Free => 2u64,
+        .Claude => 1u64,
+        .Agy => 0u64,
+        .Go => 1u64,
+    }
+}
+
+/// Workers already using a lane: running or checking, never queued or finished.
+priv fn lanes_used(s: bringcore.State, lane: bringcore.Lane) -> u64 {
+    let n = 0u64
+    for t in s.tasks {
+        if t.state == .Running || t.state == .Checking {
+            if t.lane is Option.Some(used) {
+                if used == lane { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+/// Position of a lane's quota in the snapshot, whatever order the daemon sent.
+priv fn lanes_quota_index(q: Vec<bringcore.LaneQuota>, lane: bringcore.Lane) -> Option<u64> {
+    for i in 0..q.len() {
+        if q[i].lane == lane { return .Some(i) }
+    }
+    .None
+}
+
+/// `s` padded with spaces to `width` cells, so lane columns line up.
+priv fn lanes_pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// Ink that tells a busy lane from one to leave alone.
+priv fn lanes_ink(status: bringcore.Status, th: tui.Theme) -> tui.Color {
+    match status {
+        .UseNow => th.accent.foreground,
+        .Surplus => th.link.foreground,
+        .OnPace => th.ok.foreground,
+        .Throttle => th.danger.foreground,
+        .Unknown => th.faint.foreground,
+    }
+}
+
+/// Indices of the tasks in the inbox: ready work first, then failures. Merged, stopped and
+/// unfinished work are not the owner's to judge.
+priv fn lanes_inbox(s: bringcore.State) -> Vec<u64> {
+    let order: Vec<bringcore.TaskState> = [.Ready, .Failed]
+    let out: Vec<u64> = []
+    for state in order {
+        for i in 0..s.tasks.len() {
+            if s.tasks[i].state == state { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Position of the selected task in the inbox, or `-1` when it is not there.
+priv fn lanes_selected_index(s: bringcore.State, ids: Vec<u64>, selected: str) -> i64 {
+    if selected.len() == 0u64 { return -1i64 }
+    for i in 0..ids.len() {
+        if s.tasks[ids[i]].id == selected { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Moves the selection one task, clamping at the ends. With nothing selected, a move forward
+/// selects the first task and a move back the last.
+priv fn lanes_move(mut w: Lanes, s: bringcore.State, delta: i64) {
+    let ids = lanes_inbox(s)
+    let n = ids.len()
+    if n == 0u64 {
+        w.selected = ""
+        return
+    }
+    let cur = lanes_selected_index(s, ids, w.selected)
+    let next: i64 = if cur < 0i64 {
+        if delta >= 0i64 { 0i64 } else { n.to_i64() - 1i64 }
+    } else {
+        let raw = cur + delta
+        if raw < 0i64 { 0i64 } else if raw >= n.to_i64() { n.to_i64() - 1i64 } else { raw }
+    }
+    w.selected = s.tasks[ids[next.to_u64()]].id.clone()
+}
+
+/// ID that a key applies to: the selection when it is in the inbox, else the first task, else empty.
+priv fn lanes_effective_id(s: bringcore.State, w: Lanes) -> str {
+    let ids = lanes_inbox(s)
+    if ids.is_empty() { return "" }
+    if lanes_selected_index(s, ids, w.selected) >= 0i64 { return w.selected.clone() }
+    s.tasks[ids[0u64]].id.clone()
+}
+
+/// Position of task `id` in the state, when it exists.
+priv fn lanes_task_index(s: bringcore.State, id: str) -> Option<u64> {
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// One marker for a task in the inbox.
+priv fn lanes_mark(state: bringcore.TaskState) -> str {
+    match state {
+        .Ready => "!",
+        .Failed => "x",
+        _ => ".",
+    }
+}
+
+/// Whether typed key `code` (or its unmodified base `key`) is `want`.
+priv fn lanes_is_char(code: u32, key: u32, want: u32) -> bool {
+    if tui.engine.lower_ascii(code) == want { return true }
+    key != 0u32 && tui.engine.lower_ascii(key) == want
+}
+
+/// Splits a note or failure reason into screen lines `width` cells wide.
+priv fn lanes_note_lines(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let w = std.num.max(width, 1u64)
+    for line in text.split("\n") {
+        if line.is_empty() { out.push(""); continue }
+        let at = 0u64
+        while at < line.len() {
+            let b = ui.tokens.wrap_break(line, at, line.len(), w)
+            out.push(line[at..b.end].clone())
+            if b.next <= at { break }
+            at = b.next
+        }
+    }
+    out
+}
+
+/// Approve sheet: the task's name, where it lives and the diff summary the daemon recorded.
+priv fn lanes_draw_confirm(t: bringcore.Task, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let screen_w = v.width().to_u64()
+    let screen_h = v.height().to_u64()
+    let outer_w = std.num.min(std.num.max(screen_w - 2u64, 20u64), 58u64)
+    let inner_w = if outer_w > 8u64 { outer_w - 4u64 } else { 1u64 }
+    let wrapped = lanes_note_lines(t.note, inner_w)
+    let lines = wrapped
+    if lines.is_empty() { lines.push("(no summary)") }
+    // Leave a row of the screen above and below the sheet, and never ask for more than 8 note lines.
+    let cap = std.num.max(if screen_h > 10u64 { std.num.min(screen_h - 10u64, 8u64) } else { 1u64 }, 1u64)
+    let shown = std.num.min(lines.len(), cap)
+    let outer_h = std.num.min(9u64 + shown, screen_h)
+    let title_ink = if t.state == .Ready { th.warn.foreground } else { th.danger.foreground }
+    let heading = if t.state == .Ready { "approve" } else { "failed" }
+    let hint = if t.state == .Ready { "enter approve   esc cancel" } else { "esc close" }
+    v.overlay("lanes-confirm", tui.Overlay {
+        width: tui.Sizing.fixed(outer_w.to_u16()),
+        height: tui.Sizing.fixed(outer_h.to_u16()),
+        border: tui.Border.Single,
+        padding: tui.Insets.all(1u8),
+        background: th.overlay,
+    }) { mut v =>
+        v.text(heading, foreground: title_ink, bold: true, width: .Fill)
+        v.text_untrusted(t.title, foreground: th.title.foreground, bold: true, width: .Fill)
+        v.text("${t.id} ${t.project}", foreground: th.faint.foreground, dim: true, width: .Fill)
+        v.divider(foreground: th.border)
+        for k in 0..shown {
+            v.text_untrusted(lines[k], foreground: th.text.foreground, width: .Fill)
+        }
+        v.text(hint, foreground: th.faint.foreground, dim: true, width: .Fill)
+    }
+}
+
+pub fn lanes_draw(w: Lanes, snap: Snapshot, focused: bool, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let lanes = snap.lanes
+    let order: Vec<bringcore.Lane> = [.Od, .Codex, .Zai, .Free, .Claude, .Agy, .Go]
+    let shown_lanes: Vec<u64> = []
+    for lane in order {
+        if lanes_quota_index(lanes, lane) is Option.Some(i) { shown_lanes.push(i) }
+    }
+    let ids = lanes_inbox(snap.state)
+    let rows = v.height().to_u64()
+    let lane_rows = if shown_lanes.is_empty() { 1u64 } else { shown_lanes.len() }
+    let fixed = 3u64 + lane_rows
+    let room = if rows > fixed { rows - fixed } else { 1u64 }
+    let at = std.num.max(lanes_selected_index(snap.state, ids, w.selected), 0i64).to_u64()
+    let first = if at >= room { at + 1u64 - room } else { 0u64 }
+    v.col_keyed("lanes", width: .Fill, height: .Fill, background: th.sunken, padding: .x(1)) { mut v =>
+        v.text("LANES", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        if shown_lanes.is_empty() {
+            v.text("no lane data", foreground: th.faint.foreground, dim: true)
+        }
+        for i in shown_lanes {
+            let q = lanes[i]
+            let name = lanes_name(q.lane)
+            let ink = lanes_ink(q.status, th)
+            let used = lanes_used(snap.state, q.lane)
+            let slots = lanes_slots(q.lane)
+            let line = "${lanes_pad(name, 6u64)} ${lanes_pad(lanes_word(q.status), 5u64)} ${used}/${slots}"
+            v.row_keyed("lanes-lane-${name}", width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+                v.text(line, foreground: ink, width: .Fill)
+            }
+        }
+        v.divider(foreground: th.border)
+        v.text("INBOX ${ids.len()}", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        if ids.is_empty() {
+            v.text("inbox empty", foreground: th.faint.foreground, dim: true)
+        }
+        for k in first..std.num.min(ids.len(), first + room) {
+            let t = snap.state.tasks[ids[k]]
+            let selected = t.id == w.selected
+            let open = w.confirm.len() > 0u64 && t.id == w.confirm
+            let background: tui.Color = if selected {
+                if focused { th.selected } else { th.raised }
+            } else if open {
+                th.raised
+            } else {
+                th.sunken
+            }
+            let ink = if t.state == .Ready { th.warn.foreground } else { th.danger.foreground }
+            v.row_keyed("lanes-task-${t.id}", width: .Fill, height: .fixed(1), gap: 1, background: background, padding: .x(1)) { mut v =>
+                v.text(lanes_mark(t.state), foreground: ink, bold: true)
+                v.text_untrusted(t.title, foreground: th.text.foreground, width: .Fill, bold: t.state == .Ready)
+                v.text_untrusted(t.project, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            }
+        }
+    }
+    if w.confirm.len() > 0u64 {
+        if lanes_task_index(snap.state, w.confirm) is Option.Some(i) {
+            let t = snap.state.tasks[i]
+            if t.state == .Ready || t.state == .Failed {
+                lanes_draw_confirm(t, mut v)
+            }
+        }
+    }
+}
+
+/// Handles one key press. Moving and opening a sheet return nothing; only a confirmed approval
+/// sends a message.
+priv fn lanes_key_press(mut w: Lanes, s: bringcore.State, code: u32, mods: u8, key: u32) -> Option<Msg> {
+    let ctrl = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0u8
+    if w.confirm.len() > 0u64 {
+        if code == terminal.KEY_ESCAPE {
+            w.confirm = ""
+            return .None
+        }
+        if !ctrl && (code == terminal.KEY_ENTER || lanes_is_char(code, key, 'y')) {
+            let id = w.confirm.clone()
+            w.confirm = ""
+            if lanes_task_index(s, id) is Option.Some(i) {
+                if s.tasks[i].state == .Ready {
+                    return .Some(Msg.Send { cmd: Cmd.Approve { task: id } })
+                }
+            }
+        }
+        return .None
+    }
+    if ctrl { return .None }
+    if code == terminal.KEY_UP || lanes_is_char(code, key, 'k') {
+        lanes_move(mut w, s, -1i64)
+        return .None
+    }
+    if code == terminal.KEY_DOWN || lanes_is_char(code, key, 'j') {
+        lanes_move(mut w, s, 1i64)
+        return .None
+    }
+    if code == terminal.KEY_ENTER || lanes_is_char(code, key, 'a') {
+        let id = lanes_effective_id(s, w)
+        if id.len() == 0u64 { return .None }
+        w.selected = id.clone()
+        w.confirm = id
+        return .None
+    }
+    .None
+}
+
+pub fn lanes_key(mut w: Lanes, snap: Snapshot, ev: terminal.Event) -> Option<Msg> {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key: _ } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        return lanes_key_press(mut w, snap.state, code, mods, key)
+    }
+    .None
+}
