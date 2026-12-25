@@ -116,6 +116,18 @@ priv fn sidebar_task_mark(state: bringcore.TaskState) -> str {
     }
 }
 
+/// Indices of the unfinished tasks, at most `limit`: what needs the owner first, then what is running.
+priv fn sidebar_tasks(s: bringcore.State, limit: u64) -> Vec<u64> {
+    let order: Vec<bringcore.TaskState> = [.Ready, .Failed, .Running, .Checking, .Queued]
+    let out: Vec<u64> = []
+    for state in order {
+        for i in 0..s.tasks.len() {
+            if out.len() < limit && s.tasks[i].state == state { out.push(i) }
+        }
+    }
+    out
+}
+
 /// Ink for the task marker, by how urgent the state is.
 priv fn sidebar_task_color(state: bringcore.TaskState, th: tui.Theme) -> tui.Color {
     match state {
@@ -211,6 +223,13 @@ pub fn sidebar_draw(w: Sidebar, snap: Snapshot, focused: bool, now_ms: i64, mut 
     let th = v.theme()
     let ids = sidebar_visible(snap.state, w)
     let heading = if w.archived { "ARCHIVED" } else { "RECENTS" }
+    let rows = v.height().to_u64()
+    let tasks = sidebar_tasks(snap.state, std.num.max(rows / 3, 1u64))
+    // Heading, archived row, divider, "TASKS" and the task rows are always on screen; chats get the rest.
+    let fixed = 4 + std.num.max(tasks.len(), 1u64)
+    let room = if rows > fixed { rows - fixed } else { 1 }
+    let at = std.num.max(sidebar_selected_index(snap.state, ids, w.selected), 0i64).to_u64()
+    let first = if at >= room { at + 1 - room } else { 0 }
     let empty = if w.archived { "no archived chats" } else { "no chats" }
     v.col_keyed("sidebar", width: .Fill, height: .Fill, background: th.sunken, padding: .x(1)) { v =>
         if w.searching {
@@ -224,7 +243,7 @@ pub fn sidebar_draw(w: Sidebar, snap: Snapshot, focused: bool, now_ms: i64, mut 
         if ids.is_empty() {
             v.text(empty, foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true)
         }
-        for i in 0..ids.len() {
+        for i in first..std.num.min(ids.len(), first + room) {
             let c = snap.state.chats[ids[i]]
             let selected = c.id == w.selected
             let row_bg: tui.Color = if selected {
@@ -250,10 +269,10 @@ pub fn sidebar_draw(w: Sidebar, snap: Snapshot, focused: bool, now_ms: i64, mut 
         }
         v.divider(foreground: th.border)
         v.text("TASKS", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
-        if snap.state.tasks.is_empty() {
+        if tasks.is_empty() {
             v.text("no tasks", foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true)
         }
-        for i in 0..snap.state.tasks.len() {
+        for i in tasks {
             let t = snap.state.tasks[i]
             let mark = sidebar_task_mark(t.state)
             let ink = sidebar_task_color(t.state, th)

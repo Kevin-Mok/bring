@@ -231,3 +231,19 @@ test "sidebar_ignores_non_key_and_key_release" {
     let msg = sidebar_key(mut w, snap, rel)
     assert msg.is_none()
 }
+
+test "sidebar_many_chats_keep_the_selection_and_tasks_on_screen" {
+    let chats = Vec.new<bringcore.Chat>()
+    for i in 0..30u64 { chats.push(sidebar_test_chat("c$i", "Topic $i", "fondly", 1000i64 - i.to_i64(), false, 0u64)) }
+    let tasks = Vec.new<bringcore.Task>()
+    for i in 0..9u64 { tasks.push(sidebar_test_task("m$i", "Old work", .Merged, 0i64)) }
+    tasks.push(sidebar_test_task("t1", "Merge me", .Ready, 0i64))
+    let snap = sidebar_test_snap(chats, tasks)
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(Sidebar { selected: "c25" }, snap, true, 0i64, mut v) }
+    assert app.contains("Topic 25")
+    assert !app.contains("Topic 3 ")
+    assert app.contains("Archived 0")
+    assert app.contains("Merge me")
+    assert !app.contains("Old work")
+}
