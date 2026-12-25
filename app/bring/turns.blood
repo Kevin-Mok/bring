@@ -15,4 +15,4 @@ pub fn plan_prompt(s: bringcore.State, projects: Vec<bringcore.Project>, slots: 
 pub fn rate_limited(why: str) -> bool { false }
 
 /// `q` with every lane that is still resting at `now_ms` set to `Throttle`.
-pub fn with_rests(q: Vec<bringcore.LaneQuota>, rests: Vec<(bringcore.Lane, i64)>, now_ms: i64) -> Vec<bringcore.LaneQuota> { q }
+pub fn with_rests(q: Vec<bringcore.LaneQuota>, rests: Vec<(bringcore.Lane, i64)>, now_ms: i64) -> Vec<bringcore.LaneQuota> { q.clone() }
