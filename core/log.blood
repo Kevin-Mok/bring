@@ -2,6 +2,36 @@
 /// The card `event-log` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn append(dir: str, e: Event) needs { std.sys.Fs } fails { std.sys.IoError } { () }
+/// One JSON object per line, synced before the call returns.
+pub fn append(dir: str, e: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "events.jsonl")
+    let line = std.json.encode(e)
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
 
-pub fn load(dir: str) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { [] }
+/// Replays the log. A missing file is an empty log. The last line is dropped
+/// unless it ends with a newline, since a crash can cut a write short. Any other
+/// line that is not an `Event` fails `Refused` with its line number.
+pub fn load(dir: str) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = std.path.join(dir, "events.jsonl")
+    if !std.sys.Fs.exists(path)? { return [] }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail Refused { why: "events.jsonl: not UTF-8" }
+        _ => ?
+    }
+    let lines = text.split("\n")
+    let out: Vec<Event> = Vec.new()
+    let total = lines.len()
+    let count = if total > 0u64 { total - 1u64 } else { 0u64 }
+    for i in 0..count {
+        let number = i + 1u64
+        let e: Event = try { std.json.decode<Event>(lines[i])? } catch {
+            std.json.Bad { .. } => fail Refused { why: "events.jsonl line $number: bad JSON" }
+        }
+        out.push(move e)
+    }
+    out
+}

@@ -1,0 +1,79 @@
+/// Tests for `core/log.blood`.
+namespace bringcore
+
+priv fn log_event(seq: u64, text: str) -> Event {
+    Event { seq: seq, at_ms: 1700000000000i64, kind: Kind.ChatMade, chat: "c1", text: text.clone() }
+}
+
+test "append then load round-trips every field" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        let first = log_event(1u64, "hello")
+        let second = Event { seq: 2u64, at_ms: 5i64, kind: Kind.NoteAdded, chat: "c2", task: "t1", text: "plain" }
+        append("/state", first)?
+        append("/state", second)?
+        let back = load("/state")?
+        assert back.len() == 2u64
+        assert back[0] == first
+        assert back[1] == second
+    }
+}
+
+test "a missing log file loads as an empty list" {
+    provide { std.sys.MemFs } {
+        let back = load("/state")?
+        assert back.len() == 0u64
+    }
+}
+
+test "a cut-off last line is dropped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        append("/state", log_event(1u64, "first"))?
+        let fd: std.os.Fd = std.sys.Fs.open("/state/events.jsonl", std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("{\"seq\":2,\"at_ms\":0,\"kind\":\"ChatMa"))?
+        let back = load("/state")?
+        assert back.len() == 1u64
+        assert back[0] == log_event(1u64, "first")
+    }
+}
+
+test "a bad middle line fails with its line number" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        append("/state", log_event(1u64, "first"))?
+        let fd: std.os.Fd = std.sys.Fs.open("/state/events.jsonl", std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("not json\n"))?
+        append("/state", log_event(3u64, "third"))?
+        let why: str = try { let _ = load("/state")?; "no failure" } catch {
+            Refused { why } => why
+            std.sys.IoError { .. } => "io error"
+        }
+        assert why.contains("line 2")
+    }
+}
+
+test "newlines in text survive a round trip" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        append("/state", log_event(1u64, "one\ntwo"))?
+        let back = load("/state")?
+        assert back.len() == 1u64
+        assert back[0].text == "one\ntwo"
+    }
+}
+
+test "append adds to an existing log without rewriting it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        let first = log_event(1u64, "first")
+        let line = std.json.encode(first)
+        std.sys.Fs.write("/state/events.jsonl", std.bytes.of_str("$line\n"))?
+        append("/state", log_event(2u64, "second"))?
+        let back = load("/state")?
+        assert back.len() == 2u64
+        assert back[0] == first
+    }
+}
