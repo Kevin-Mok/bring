@@ -160,6 +160,7 @@ JSON field names match the Blood names. An empty `project` on a chat means all p
 | `POST /v1/chat {project,text}` | either | Start a chat, returns its ID |
 | `POST /v1/title {chat,title}` | either | Rename a chat |
 | `POST /v1/archive {chat,on}` | owner | Archive or restore a chat |
+| `POST /v1/read {chat}` | owner | Clear a chat's unread dot |
 | `POST /v1/note {text}` | either | Record a decision for all chats |
 | `POST /v1/say {chat,text}` | either | Send a message |
 | `POST /v1/task {chat,project,title,brief,check}` | either | Queue a task |
@@ -167,6 +168,8 @@ JSON field names match the Blood names. An empty `project` on a chat means all p
 | `POST /v1/brain {chat,lane}` | owner | Switch brain |
 | `POST /v1/approve {task}` | owner | Merge |
 | `POST /v1/pause {on}` | owner | Pause or resume launches |
+
+Every accepted POST answers `{"id":"..."}`, empty when there is no new ID. A refused one answers 404 or 422 with `{"error":"..."}`. 401, 403 and 413 may have no body.
 
 **Commands:** `bring` (UI), `bring serve`, `bring status [--json]`, `bring chat new|list|title|archive`, `bring say CHAT TEXT [--wait]`, `bring note TEXT`, `bring task add PROJECT --title T --brief B --check CMD`, `bring task list|show|stop`, `bring approve TASK`, `bring brain CHAT LANE`, `bring pause|resume`, `bring project add|list|remove`. Exit codes: 0 done, 1 failed, 2 bad usage, 3 daemon not running.
 
@@ -250,7 +253,7 @@ Every lane also gets `~/.cache`. Put `--` before the prompt when the prompt star
 
 **`runner`** `app/bring/runner.blood`, min 7. `run_turn(...)` spawns with `spawn_io`, sends each parsed `Out` to one channel, and on stop sends SIGTERM then SIGKILL after 5 seconds to the whole process group. A turn that exits 0 on the `Agy` lane without `Done` sends `Done`. Any other exit without `Done` or `Failed` sends `Failed` with the last 20 stderr lines. Tests use a shell script that replays fixtures. Commit `feat(bring): run agent turns`.
 
-**`daemon-loop`** `app/bring/daemon.blood`, min 9. Implements `Core`. One owner of `State`; reads commands, runner output, a quota tick (30 s) and an autopilot tick (5 s). After a worker finishes: run `check` in its worktree in the same sandbox, compare `main`, then `Ready`, retry once, or `Failed`. On start, tasks that were running go back to `Queued` with their worktree kept. Commit `feat(bring): add the daemon loop`.
+**`daemon-loop`** `app/bring/daemon.blood`, min 9. Implements `Core`. One owner of `State`; reads commands, runner output, a quota tick (30 s) and an autopilot tick (5 s). After a worker finishes: run `check` in its worktree in the same sandbox, compare `main`, then `Ready`, retry once, or `Failed`. On start, append `TaskRequeued` for each task that was running (its worktree is kept) and `TurnFailed` for each busy chat, and create `owner/` with mode 0700, because the sandbox needs it to exist. The brief sent to an agent is `bringcore.brief` plus one line per lane. Commit `feat(bring): add the daemon loop`.
 
 **`http-api`** `app/bring/api.blood`, min 15. The table above. Compare tokens in constant time. Body limit 1 MiB. Tests use `http.Call.Loopback`: every call, no token 401, agent token on an owner call 403, bad JSON 422, unknown task 404. Commit `feat(bring): serve the API`.
 
@@ -270,7 +273,7 @@ Every lane also gets `~/.cache`. Put `--` before the prompt when the prompt star
 
 Commits: `feat(tui): add sidebar`, `feat(tui): add chat`, `feat(tui): add lanes`.
 
-**`tui-join`** `app/bring/ui.blood`, `app/bring/main.blood`, min 9. Depends on the three above and `commands`. Polling task, keys from the sketch, `?` help, resize, "daemon not running" screen with the fix, `bring` piped prints status. Commit `feat(tui): join the terminal app`.
+**`tui-join`** `app/bring/ui.blood`, `app/bring/main.blood`, min 9. Depends on the three above and `commands`. Load `/v1/state` once, then fold `/v1/events` with `bringcore.apply`. Opening a chat sends `Read`. Pass pasted text to the composer with `tui.TextInputState.paste`. Brain menu is Ctrl+B. Polling task, keys from the sketch, `?` help, resize, "daemon not running" screen with the fix, `bring` piped prints status. Commit `feat(tui): join the terminal app`.
 
 **Checkpoint: Kevin uses this daily before wave 4 starts.** Install `bring.service` as a user service.
 
