@@ -131,6 +131,8 @@ priv fn launch_model_of(b: Brain) -> str {
 pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
     let cmd: std.sys.Command = std.sys.command("bwrap")
     std.sys.arg(mut cmd, "--die-with-parent")
+    // Background jobs die with the turn, and an agent cannot see or stop other processes.
+    std.sys.arg(mut cmd, "--unshare-pid")
     launch_bind(mut cmd, "--ro-bind", "/")
     launch_two(mut cmd, "--dev", "/dev")
     launch_two(mut cmd, "--proc", "/proc")
