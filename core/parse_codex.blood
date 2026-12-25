@@ -43,11 +43,21 @@ priv fn codex_parse(s: str) -> Vec<Out> fails { std.json.Bad } {
             if !text.is_empty() { out.push(Out.Text(text)) }
         } else if what == "command_execution" {
             let line: str = codex_tool_line(item.str_or("command", "")?)
-            if !line.is_empty() { out.push(Out.Tool(line)) }
+            if !line.is_empty() { out.push(Out.Tool("bash $line")) }
+        }
+        else if what == "file_change" {
+            let changes: std.json.Cursor = item.field("changes")?
+            loop {
+                match changes.next_elem()? {
+                    .None => break,
+                    .Some(change) => out.push(Out.Tool("edit ${change.str_or("path", "")?}")),
+                }
+            }
         }
     } else if kind == "turn.completed" {
         match c.get_field("usage")? {
             .Some(usage) => {
+                // shortcut: this counts every request in the turn, so long turns look fuller than they are.
                 let tokens: u64 = usage.u64_or("input_tokens", 0u64)?
                 if tokens > 0u64 { out.push(Out.Usage(tokens)) }
             },

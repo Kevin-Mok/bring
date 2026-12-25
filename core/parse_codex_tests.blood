@@ -85,7 +85,7 @@ test "a completed command becomes one short tool line" {
         let lines = codex_t_fixture("codex")?
         let got = codex_line(codex_t_find(lines, "\"exit_code\":0"))
         assert got.len() == 1u64
-        assert got[0] == Out.Tool("cat note.txt")
+        assert got[0] == Out.Tool("bash cat note.txt")
     }
 }
 
@@ -103,7 +103,7 @@ test "the whole successful fixture becomes one turn" {
         assert got.len() == 6u64
         assert got[0] == Out.Session("01a2aa97-fe1b-74f2-aa5a-0ae446b66618")
         assert got[1] == Out.Text("I’ll run `cat note.txt` and return its output verbatim.")
-        assert got[2] == Out.Tool("cat note.txt")
+        assert got[2] == Out.Tool("bash cat note.txt")
         assert got[3] == Out.Text("hello fixture")
         assert got[4] == Out.Usage(46704u64)
         assert got[5] == Out.Done
@@ -136,5 +136,10 @@ test "a long command is cut to one short line" {
     let line = "{\"type\":\"item.completed\",\"item\":{\"id\":\"i\",\"type\":\"command_execution\",\"command\":\"/usr/bin/bash -lc '${long}'\",\"status\":\"completed\"}}"
     let got = codex_line(line)
     assert got.len() == 1u64
-    assert got[0] == Out.Tool("${long[0..60]}...")
+    assert got[0] == Out.Tool("bash ${long[0..60]}...")
+}
+
+test "a file change names each file" {
+    let got = codex_line("{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"a.rs\",\"kind\":\"add\"},{\"path\":\"b.rs\",\"kind\":\"update\"}]}}")
+    assert got == [Out.Tool("edit a.rs"), Out.Tool("edit b.rs")]
 }
