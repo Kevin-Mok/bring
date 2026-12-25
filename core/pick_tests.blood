@@ -2,7 +2,7 @@
 namespace bringcore
 
 priv fn pick_quota(lane: Lane, status: Status) -> LaneQuota {
-    LaneQuota { lane: lane, status: status }
+    LaneQuota { lane: lane, status: status, model: "some-model" }
 }
 
 /// The brain for one lane entry, or a poison brain that fails the assertions.
@@ -182,4 +182,10 @@ test "free slots count every usable lane" {
 test "a lane with no quota entry is not picked" {
     let q: Vec<LaneQuota> = []
     assert pick(q, [], 0u64, 0.0, 0i64).is_none()
+}
+
+test "codex without a model name is not picked" {
+    let q: Vec<LaneQuota> = [LaneQuota { lane: .Codex, status: .UseNow }]
+    assert pick(q, [], 0, 1.0, 0).is_none()
+    assert free_slots(q, [], 0, 1.0, 0) == 0
 }

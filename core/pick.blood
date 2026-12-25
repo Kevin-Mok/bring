@@ -132,6 +132,8 @@ priv fn pick_lane_free(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, l
     let status = pick_status(q, lane)
     let .Some(st) = status else { return 0u64 }
     if !pick_usable(st) { return 0u64 }
+    // Codex has no default model here, so without a name from quotarev it cannot start.
+    if lane == .Codex && pick_quota_model(q, lane).is_empty() { return 0u64 }
     let used = pick_count(running, lane)
     let left = if used >= cap { 0u64 } else { cap - used }
     let blocked = if lane == .Od { outside_od } else { 0u64 }
