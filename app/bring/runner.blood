@@ -38,13 +38,15 @@ pub fn run_turn(id: str, lane: bringcore.Lane, cmd: std.sys.Command, stop: std.s
 }
 
 /// Reads a running child to its end, then turns the ending into one last `Said`.
-priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild, stop: std.sync.Atomic<bool>, to: std.sync.Channel<Said>) needs { std.sys.Process } {
+priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild, stop: std.sync.Atomic<bool>, to: std.sync.Channel<Said>) needs { std.sys.Process, std.sys.Clock } {
     // The prompt travels as an argument, so nothing reads this pipe. Codex waits for its EOF.
     child.close_stdin()
     let pending: std.bytes.Bytes = std.bytes.Bytes.new()
     let errbuf: std.bytes.Bytes = std.bytes.Bytes.new()
     let errlines: Vec<str> = Vec.new()
-    let ended: bool = false
+    // Held back until the child is gone, so nobody reads files it is still writing.
+    let last: Option<bringcore.Out> = .None
+    let over_at: u64 = 0
     let stopped: bool = false
     let io_msg: str = ""
     let fin: Option<std.sys.Exit> = loop {
@@ -57,13 +59,18 @@ priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild
         }
         if io_msg.len > 0u64 { break .None }
         for line in move runner_take_lines(mut pending) {
-            runner_deliver(lane, line, to, id, mut ended)
+            runner_deliver(lane, line, to, id, mut last)
         }
         let err_n: u64 = try { child.read_stderr_within(mut errbuf, runner_STDERR_NS)? } catch {
             std.sys.IoError { .. } => 0u64,
         }
         if err_n > 0u64 {
             runner_absorb(mut errbuf, mut errlines)
+        }
+        if last.is_some() {
+            if over_at == 0 { over_at = std.sys.Clock.now() }
+            // A leftover background job can keep a finished agent open.
+            if std.sys.Clock.now() - over_at > runner_GRACE_NS { break .None }
         }
         if stop.load(std.sync.Ordering.SeqCst) {
             stopped = true
@@ -82,9 +89,17 @@ priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild
             if now is .Some(_) { break now }
         }
     }
+    // The child may have printed its last lines between the final read and its exit.
+    loop {
+        let n: u64 = try { child.read_stdout_within(mut pending, runner_STDERR_NS)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { break }
+    }
+    for line in move runner_take_lines(mut pending) { runner_deliver(lane, line, to, id, mut last) }
     // A last line with no trailing newline still counts, then the group is reaped.
     if runner_rest_line(mut pending) is .Some(line) {
-        runner_deliver(lane, line, to, id, mut ended)
+        runner_deliver(lane, line, to, id, mut last)
     }
     loop {
         let n: u64 = try { child.read_stderr_within(mut errbuf, runner_STDERR_NS)? } catch {
@@ -98,7 +113,10 @@ priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild
         runner_trim(mut errlines)
     }
     child.abort()
-    if ended { return }
+    if move last is .Some(out) {
+        runner_send(to, id, out)
+        return
+    }
     if stopped {
         runner_send(to, id, .Failed("stopped"))
         return
@@ -123,10 +141,13 @@ priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild
     }
 }
 
-/// Sends one parsed result and notes a terminal one, so the turn never ends twice.
-priv fn runner_deliver(lane: bringcore.Lane, line: str, to: std.sync.Channel<Said>, id: str, mut ended: bool) {
+/// Sends each parsed result, but keeps the first `Done` or `Failed` in `last`.
+priv fn runner_deliver(lane: bringcore.Lane, line: str, to: std.sync.Channel<Said>, id: str, mut last: Option<bringcore.Out>) {
     for out in move runner_parse(lane, line) {
-        if out is .Done | .Failed(_) { ended = true }
+        if out is .Done | .Failed(_) {
+            if last.is_none() { last = .Some(out) }
+            continue
+        }
         runner_send(to, id, out)
     }
 }

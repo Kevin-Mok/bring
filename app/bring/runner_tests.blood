@@ -205,3 +205,22 @@ test "a child that ignores SIGTERM is killed as a group after the grace" {
         assert summary.2.contains("stop")
     }
 }
+
+test "a finished turn is reported only after the agent has exited" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let began: u64 = std.sys.Clock.now()
+        let xs: Vec<Said> = runner_test_run("turn-ten", .Claude, "cat tests/fixtures/claude.jsonl; sleep 0.6")
+        assert std.sys.Clock.now() - began >= 500_000_000u64
+        assert runner_test_summary(xs).0 == 1u64
+        assert xs[xs.len() - 1].out is .Done
+    }
+}
+
+test "output printed just before the exit is never lost" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        for i in 0..20u64 {
+            let xs: Vec<Said> = runner_test_run("turn-eleven", .Claude, "sleep 0.05; tail -n 1 tests/fixtures/claude.jsonl")
+            assert xs[xs.len() - 1].out is .Done
+        }
+    }
+}
