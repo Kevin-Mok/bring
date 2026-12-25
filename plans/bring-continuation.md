@@ -67,7 +67,7 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   only review and integration remain. Merge current main, read the diff, and require
   `scripts/prove_test.sh` to exit 0 with at least 62 passed. Ensure cleanup stops only
   processes started by the harness.
-- [ ] **phone-serve**. Contract in bring.md, wave 4. The daemon has only `/v1/*` routes,
+- [x] **phone-serve**. Contract in bring.md, wave 4. The daemon has only `/v1/*` routes,
   so nothing serves `web/` yet. Require `scripts/check app/bring/api.blood 15` with no
   fewer tests than before the card, and `scripts/check app/bring/pages.blood 3`.
 - [ ] **integrated-gate**. Orchestrator only, on main: the commands under "Verification
@@ -190,3 +190,19 @@ from the wrong directory. All execution checks above await fresh results.
   kill-restart row adds a project in a fresh `git init` repo with no commit and
   a task with `check: "true"`, so the real daemon's worktree add may refuse;
   `scripts/prove` on the release binary in integrated-gate must settle it.
+- phone-serve, 2026-12-25, fresh worker session. Baseline measured in the new
+  checkout at `b916795`: `scripts/check app/bring/api.blood 15` PASS 24,
+  `scripts/check app/bring/pages.blood 3` exit 1 because the file did not exist.
+  `706c30a` adds `app/bring/pages.blood` holding the five `web/` files as raw
+  string constants with their content types, a `page(path)` lookup that answers
+  only the five exact paths and never reads disk, five unauthenticated GET
+  routes in `app/bring/api.blood`, and page requests handled before the token
+  and body checks. Orchestrator review: only the card's four files changed,
+  `web/` untouched, the three new API tests cover unauthenticated page bytes,
+  a still-refused `/v1/state` 401 and agent 403, and unknown or disk-looking
+  paths 404 even with the owner token. No test removed or weakened; api tests
+  went 24 to 27, pages 0 to 4. Merge, then on main: `PASS app/bring/api.blood
+  27 tests` exit 0 and `PASS app/bring/pages.blood 4 tests` exit 0; the branch
+  ran `blood test core app/bring app/gui` exit 0, 396 passed 0 failed (389
+  before). Open gap: phone bytes over the real daemon and Safe-area behaviour
+  stay for integrated-gate and the Pixel check.
