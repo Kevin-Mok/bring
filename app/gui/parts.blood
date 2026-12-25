@@ -1,0 +1,28 @@
+/// Sidebar, chat and lanes for the window.
+/// The card `gui-parts` in plans/bring.md holds the full contract.
+namespace bringgui
+
+/// What a part asks the app to do.
+@derive(Eq, Show)
+pub enum GuiMsg {
+    Open { chat: str }
+    Home
+    Search { text: str }
+    ShowArchived { on: bool }
+    NewChat { project: str, text: str }
+    Say { chat: str, text: str }
+    Archive { chat: str, on: bool }
+    SetBrain { chat: str, lane: bringcore.Lane }
+    Review { task: str }
+    Approve { task: str }
+    Stop { task: str }
+    Pause { on: bool }
+}
+
+/// What is on screen, apart from the daemon's state. An empty `chat` is the home screen;
+/// `review` holds the task whose diff summary is open.
+@derive(Eq, Show)
+pub struct Gui { chat: str = "", search: str = "", archived: bool = false, draft: str = "", review: str = "" }
+
+/// Draws one frame. Below 700 px wide it is the phone layout.
+pub fn gui_draw(w: Gui, s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, projects: Vec<bringcore.Project>, now_ms: i64, mut v: ui.View<GuiMsg>) { () }

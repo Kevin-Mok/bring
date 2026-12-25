@@ -1,0 +1,10 @@
+/// `bring-gui`: the window. Its parts know the state, not the network.
+Package {
+    name: "bringgui"
+    version: "0.1.0"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bringcore", caps: [.Fs, .Process] }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}

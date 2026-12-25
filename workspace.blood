@@ -1,8 +1,8 @@
 Workspace {
     toolchain: "0.0.22"
-    // Ours, then Blood's own packages, which scripts/vendor copies into pkg/. Wave 4 adds app/gui.
+    // Ours, then Blood's own packages, which scripts/vendor copies into pkg/.
     members: [
-        "core", "app/bring",
+        "core", "app/bring", "app/gui",
         "pkg/abi", "pkg/ansi", "pkg/fuzzy", "pkg/http", "pkg/image", "pkg/regex", "pkg/schedule", "pkg/terminal", "pkg/tls", "pkg/tls/io", "pkg/tui", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/verify",
     ]
 }
