@@ -15,11 +15,12 @@ and one human deciding what runs next, which session said what, and whether to m
 one short CTO chat per topic, and folds every action into a single append-only log — the ring — so
 the terminal, the window and your phone can never disagree.
 
-*Seven lanes. One log to bind them.* Bleeding edge is not a metaphor here: every layer is
-[Blood](https://github.com/anomalyco/blood) 0.0.22 — a pre-alpha systems language with effect rows,
-linear values and its own renderer. That is why the suites replay recorded agent output instead of
-burning your quota on a model, every turn runs inside `bwrap`, and nothing merges without your
-keypress. The ink and crimson on this page are Blood's own palette, not a mood board.
+*Seven lanes. One log to bind them.* Every layer is
+[Blood](https://github.com/anomalyco/blood) 0.0.22 — a language with four releases in its first
+three days, effect rows, linear values and its own renderer. That is why the suites replay
+recorded agent output instead of burning your quota on a model, every turn runs inside `bwrap`,
+and nothing merges without your keypress. The ink and crimson on this page are Blood's own
+palette, not a mood board.
 
 - **One ring, many clients.** The truth is one file, `~/.local/state/bring/events.jsonl`. State folds
   from it on every start, every change is `append` then `apply`, and a failed write changes nothing —
@@ -45,7 +46,7 @@ keypress. The ink and crimson on this page are Blood's own palette, not a mood b
 
 | Layer | Where it lives | Why it was chosen |
 |---|---|---|
-| **Blood 0.0.22** — language, toolchain, `tui`/`ui`/`http` packages | `workspace.blood`, `core/`, `app/`, `pkg/` (vendored by `scripts/vendor`) | One toolchain for daemon, CLI, terminal UI and GUI parts, and effect rows mean a pure decision cannot quietly gain I/O. The bleeding edge is the point: an orchestrator for agents, built on a language that is itself an experiment, with every layer small enough to read. |
+| **Blood 0.0.22** — language, toolchain, `tui`/`ui`/`http` packages | `workspace.blood`, `core/`, `app/`, `pkg/` (vendored by `scripts/vendor`) | One toolchain for daemon, CLI, terminal UI and GUI parts; effect rows mean a pure decision cannot quietly gain I/O, and every layer is small enough to read in an afternoon. |
 | **Event log as the only truth** | `core/log.blood`, `core/state.blood` | State folds from `events.jsonl` on every start, so a crash loses nothing and the TUI, API, GUI and phone read identical numbers. `append` then `apply` makes a failed write a no-op instead of a half-truth. |
 | **`bwrap` sandbox per turn** | `core/launch.blood` | Agents get a worktree, not the machine: logins and the owner token hidden, `/run` masked, jobs dying with the turn, each lane's CLI flags pinned so tools cannot escape into a shared server. |
 | **One runner, four parsers** | `app/bring/runner.blood`, `core/parse_*.blood` | Claude, Codex and OpenCode print one JSON object per line when headless and agy prints plain text, so streaming, stop and "20 stderr lines on failure" live in one runner behind four small parsers instead of four copies. |
