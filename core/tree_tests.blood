@@ -1,0 +1,233 @@
+/// Tests for `core/tree.blood`: real Git in a TempDir.
+namespace bringcore
+
+priv fn tree_t_git(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=bring")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=bring@localhost")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.Process.run(cmd)?
+}
+
+/// An initialised repo on `main` holding `a.txt` with `text`.
+priv fn tree_t_repo(base: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo: str = "${base}/repo"
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = tree_t_git(repo, ["init", "-q", "-b", "main"])?
+    std.sys.write_text("${repo}/a.txt", text)?
+    let _ = tree_t_git(repo, ["add", "-A"])?
+    let _ = tree_t_git(repo, ["commit", "-q", "-m", "base"])?
+    repo
+}
+
+test "add creates a worktree on bring/TASK from main" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-add")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        assert tree == "${root}/c1"
+        assert std.sys.Fs.exists("${tree}/a.txt")?
+        assert tree_t_git(tree, ["rev-parse", "--abbrev-ref", "HEAD"])?.stdout.trim() == "bring/c1"
+        assert tree_t_git(tree, ["rev-parse", "HEAD"])?.stdout.trim() == main_sha(repo)?
+    }
+}
+
+test "add reuses an existing worktree and keeps its work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-reuse")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/b.txt", "kept\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "work"])?
+        let again: str = add(repo, "c1", root)?
+        assert again == tree
+        assert std.sys.Fs.exists("${tree}/b.txt")?
+        assert std.sys.Fs.read_text("${tree}/b.txt")? == "kept\n"
+    }
+}
+
+test "add refuses a directory that is not a repo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-norepo")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let plain: str = "${base}/plain"
+        std.sys.Fs.make_dir_all(plain)?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let why: str = try { let _ = add(plain, "c1", root)?; "" } catch { Refused { why } => why }
+        assert !why.is_empty()
+        assert !(std.sys.Fs.exists("${root}/c1")?)
+    }
+}
+
+test "main_sha follows new commits on main" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-sha")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let before: str = main_sha(repo)?
+        assert before.len == 40u64
+        std.sys.write_text("${repo}/b.txt", "x\n")?
+        let _ = tree_t_git(repo, ["add", "-A"])?
+        let _ = tree_t_git(repo, ["commit", "-q", "-m", "next"])?
+        let after: str = main_sha(repo)?
+        assert before != after
+        assert after == tree_t_git(repo, ["rev-parse", "main"])?.stdout.trim()
+    }
+}
+
+test "diff_stat names the changed file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-stat")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "two\n")?
+        let stat: str = diff_stat(tree)?
+        assert stat.contains("a.txt")
+        assert stat.contains("1 file")
+    }
+}
+
+test "land fast-forwards main and drop removes the worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-land")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "two\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "change"])?
+        let before: str = main_sha(repo)?
+        land(repo, "c1")?
+        assert main_sha(repo)? != before
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "two\n"
+        assert drop_if_landed(repo, tree)?
+        assert !(std.sys.Fs.exists(tree)?)
+    }
+}
+
+test "land refuses a rebase conflict, names the file and aborts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-conflict")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "branch\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "branch"])?
+        std.sys.write_text("${repo}/a.txt", "main\n")?
+        let _ = tree_t_git(repo, ["add", "-A"])?
+        let _ = tree_t_git(repo, ["commit", "-q", "-m", "main"])?
+        let before: str = main_sha(repo)?
+        let why: str = try { land(repo, "c1")?; "" } catch { Refused { why } => why }
+        assert why.contains("a.txt")
+        assert main_sha(repo)? == before
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "main\n"
+        assert tree_t_git(tree, ["status", "--porcelain"])?.stdout.trim().is_empty()
+    }
+}
+
+test "land refuses when the main checkout changed the same file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-dirty")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "branch\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "branch"])?
+        std.sys.write_text("${repo}/a.txt", "dirty\n")?
+        let before: str = main_sha(repo)?
+        let why: str = try { land(repo, "c1")?; "" } catch { Refused { why } => why }
+        assert why.contains("a.txt")
+        assert main_sha(repo)? == before
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "dirty\n"
+        assert std.sys.Fs.exists(tree)?
+    }
+}
+
+test "drop_if_landed keeps a worktree that has not landed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-unlanded")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "work\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "work"])?
+        assert !(drop_if_landed(repo, tree)?)
+        assert std.sys.Fs.exists(tree)?
+        assert tree_t_git(tree, ["rev-parse", "--abbrev-ref", "HEAD"])?.stdout.trim() == "bring/c1"
+    }
+}
+
+test "drop_if_landed never forces an uncommitted leftover out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-leftover")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "two\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "change"])?
+        land(repo, "c1")?
+        std.sys.write_text("${tree}/leftover.txt", "keep me\n")?
+        assert !(drop_if_landed(repo, tree)?)
+        assert std.sys.Fs.exists("${tree}/leftover.txt")?
+        assert std.sys.Fs.read_text("${tree}/leftover.txt")? == "keep me\n"
+    }
+}
+
+test "land refuses when the checkout is not on main" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-branch")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let root: str = "${base}/trees"
+        std.sys.Fs.make_dir_all(root)?
+        let tree: str = add(repo, "c1", root)?
+        std.sys.write_text("${tree}/a.txt", "two\n")?
+        let _ = tree_t_git(tree, ["add", "-A"])?
+        let _ = tree_t_git(tree, ["commit", "-q", "-m", "change"])?
+        let _ = tree_t_git(repo, ["switch", "-q", "-c", "side"])?
+        let why: str = try { land(repo, "c1")?; "" } catch { Refused { why } => why }
+        assert why.contains("side")
+        assert main_sha(repo)? == tree_t_git(repo, ["rev-parse", "main"])?.stdout.trim()
+    }
+}

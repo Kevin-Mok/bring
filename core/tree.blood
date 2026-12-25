@@ -2,12 +2,136 @@
 /// The card `worktree` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn add(repo: str, task: str, root: str) -> str needs { std.sys.Process } fails { Refused } { "" }
+/// A command that reads a child's whole answer without failing on a nonzero exit.
+priv fn tree_command(dir: str, args: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=bring")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=bring@localhost")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    cmd
+}
 
-pub fn main_sha(repo: str) -> str needs { std.sys.Process } fails { Refused } { "" }
+priv fn tree_clean(output: std.sys.Output) -> bool {
+    output.status is std.sys.Exit.Code { code: 0u8 }
+}
 
-pub fn diff_stat(tree: str) -> str needs { std.sys.Process } fails { Refused } { "" }
+priv fn tree_why(output: std.sys.Output) -> str {
+    let err: str = output.stderr.trim()
+    if !err.is_empty() { return err }
+    let out: str = output.stdout.trim()
+    if out.is_empty() { "git failed" } else { out }
+}
 
-pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } { () }
+priv fn tree_run(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Refused } {
+    let cmd: std.sys.Command = tree_command(dir, args)
+    try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail Refused { why: "cannot run git in $dir" } }
+}
 
-pub fn drop_if_landed(repo: str, tree: str) -> bool needs { std.sys.Process } fails { Refused } { false }
+priv fn tree_ok(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Refused } {
+    let output: std.sys.Output = tree_run(dir, args)?
+    if !tree_clean(output) { fail Refused { why: tree_why(output) } }
+    output
+}
+
+/// A git call whose failure is an answer rather than a refusal, such as "branch absent".
+priv fn tree_try(dir: str, args: Vec<str>) -> std.Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd: std.sys.Command = tree_command(dir, args)
+    try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Paths in `git status --porcelain` order, including untracked and renamed ones.
+priv fn tree_paths(raw: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for line in raw.lines() {
+        if line.len <= 3u64 { continue }
+        let rest: str = line[3..line.len].clone()
+        let arrow: u64 = rest.find(" -> ") ?? rest.len
+        let path: str = if arrow < rest.len { rest[arrow + 4u64..rest.len].clone() } else { rest }
+        if !path.is_empty() && !paths.contains(path.clone()) { paths.push(path) }
+    }
+    paths
+}
+
+/// The worktree that holds `branch`, found from the repo's own worktree list.
+priv fn tree_path_of(repo: str, branch: str) -> str needs { std.sys.Process } fails { Refused } {
+    let listing: str = tree_ok(repo, ["worktree", "list", "--porcelain"])?.stdout
+    let want: str = "branch refs/heads/$branch"
+    let at: str = ""
+    for line in listing.lines() {
+        if line.starts_with("worktree ") { at = line[9..line.len].clone() }
+        if line == want && !at.is_empty() { return at }
+    }
+    fail Refused { why: "no worktree holds $branch" }
+}
+
+pub fn add(repo: str, task: str, root: str) -> str needs { std.sys.Process } fails { Refused } {
+    let path: str = std.path.join(root, task)
+    let existing = tree_try(path.clone(), ["rev-parse", "--show-toplevel"])
+    if existing is .Some(output) {
+        if tree_clean(output) { return path }
+    }
+    let branch: str = "bring/$task"
+    let known = tree_try(repo, ["rev-parse", "--verify", "--quiet", branch.clone()])
+    if known is .Some(output) {
+        if tree_clean(output) {
+            let _ = tree_ok(repo, ["worktree", "add", "--quiet", path.clone(), branch.clone()])?
+            return path
+        }
+    }
+    let _ = tree_ok(repo, ["worktree", "add", "--quiet", "-b", branch, path.clone(), "main"])?
+    path
+}
+
+pub fn main_sha(repo: str) -> str needs { std.sys.Process } fails { Refused } {
+    tree_ok(repo, ["rev-parse", "main"])?.stdout.trim()
+}
+
+pub fn diff_stat(tree: str) -> str needs { std.sys.Process } fails { Refused } {
+    tree_ok(tree, ["diff", "--stat", "main"])?.stdout.trim()
+}
+
+pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } {
+    let branch: str = "bring/$task"
+    let tree: str = tree_path_of(repo, branch)?
+    let head: str = tree_ok(repo, ["symbolic-ref", "--short", "HEAD"])?.stdout.trim()
+    if head != "main" { fail Refused { why: "checkout is on $head, not main" } }
+    let main_paths: Vec<str> = tree_paths(tree_ok(repo, ["status", "--porcelain"])?.stdout)
+    let task_paths: Vec<str> = tree_paths(tree_ok(tree, ["status", "--porcelain"])?.stdout)
+    let changed: Vec<str> = tree_ok(tree, ["diff", "--name-only", "main"])?.stdout.lines()
+    for i in 0..changed.len() {
+        let path: str = changed[i].clone()
+        if !path.is_empty() && !task_paths.contains(path.clone()) { task_paths.push(path) }
+    }
+    let clash: Vec<str> = []
+    for i in 0..main_paths.len() {
+        let path: str = main_paths[i].clone()
+        if task_paths.contains(path.clone()) && !clash.contains(path.clone()) { clash.push(path) }
+    }
+    if !clash.is_empty() {
+        fail Refused { why: "main checkout has changes to: ${std.text.join(clash, ", ")}" }
+    }
+    let rebased: std.sys.Output = tree_run(tree, ["rebase", "main"])?
+    if !tree_clean(rebased) {
+        let unmerged: Vec<str> = tree_ok(tree, ["diff", "--name-only", "--diff-filter=U"])?.stdout.lines()
+        let _ = tree_ok(tree, ["rebase", "--abort"])?
+        let names: str = if unmerged.is_empty() { tree_why(rebased) } else { std.text.join(unmerged, ", ") }
+        fail Refused { why: "rebase conflict: $names" }
+    }
+    let _ = tree_ok(repo, ["merge", "--ff-only", branch])?
+}
+
+pub fn drop_if_landed(repo: str, tree: str) -> bool needs { std.sys.Process } fails { Refused } {
+    if tree_try(tree, ["rev-parse", "--show-toplevel"]) is .None { return true }
+    let branch: str = tree_ok(tree, ["rev-parse", "--abbrev-ref", "HEAD"])?.stdout.trim()
+    let landed: std.sys.Output = tree_run(repo, ["merge-base", "--is-ancestor", branch.clone(), "main"])?
+    if !tree_clean(landed) { return false }
+    let removed: std.sys.Output = tree_run(repo, ["worktree", "remove", tree.clone()])?
+    if !tree_clean(removed) { return false }
+    let _ = tree_try(repo, ["branch", "-d", branch])
+    true
+}
