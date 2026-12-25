@@ -1,0 +1,244 @@
+/// Tests for the `autopilot-step` card: what the autopilot launches, times out, and asks for.
+namespace bringcore
+
+priv fn autopilot_test_quota(lane: Lane, status: Status) -> LaneQuota {
+    LaneQuota { lane: lane, status: status, model: "m" }
+}
+
+priv fn autopilot_test_task(id: str, project: str, state: TaskState, started_ms: i64, lane: Option<Lane>) -> Task {
+    Task { id: id.clone(), chat: "c1", project: project.clone(), title: "T", brief: "b", check: "c",
+           state: state, lane: lane, started_ms: started_ms }
+}
+
+priv fn autopilot_test_state(move tasks: Vec<Task>) -> State {
+    State { tasks: tasks }
+}
+
+priv fn autopilot_test_lane(acts: Vec<Act>, i: u64) -> Lane {
+    match acts[i] {
+        .Launch { brain, .. } => brain.lane,
+        .AskForWork { .. } => Lane.Agy,
+        .TimeOut { .. } => Lane.Agy,
+    }
+}
+
+test "an empty queue asks for work" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 1
+    match acts[0] {
+        .AskForWork { slots } => assert slots == 10,
+        .Launch { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+}
+
+test "the oldest queued task starts first" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([
+        autopilot_test_task("t1", "p", .Queued, 0i64, .None),
+        autopilot_test_task("t2", "p", .Queued, 0i64, .None),
+    ])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 3
+    match acts[0] {
+        .Launch { task, .. } => assert task == "t1",
+        .AskForWork { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+    match acts[1] {
+        .Launch { task, .. } => assert task == "t2",
+        .AskForWork { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+    match acts[2] {
+        .AskForWork { slots } => assert slots == 8,
+        .Launch { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+}
+
+test "a project runs at most two tasks at once" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([
+        autopilot_test_task("r1", "p", .Running, 11_000_000i64, .Some(.Od)),
+        autopilot_test_task("r2", "p", .Running, 11_000_000i64, .Some(.Od)),
+        autopilot_test_task("q1", "p", .Queued, 0i64, .None),
+        autopilot_test_task("q2", "other", .Queued, 0i64, .None),
+    ])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 12_000_000i64, 0i64)
+    assert acts.len() == 2
+    match acts[0] {
+        .Launch { task, .. } => assert task == "q2",
+        .AskForWork { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+    match acts[1] {
+        .AskForWork { slots } => assert slots == 6,
+        .Launch { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+}
+
+test "a running task times out at 45 minutes" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .Throttle)]
+    let s = autopilot_test_state([
+        autopilot_test_task("t1", "p", .Running, 7_300_000i64, .Some(.Od)),
+    ])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 1
+    match acts[0] {
+        .TimeOut { task } => assert task == "t1",
+        .Launch { .. } => assert false,
+        .AskForWork { .. } => assert false,
+    }
+}
+
+test "a task just under 45 minutes is left alone" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .Throttle)]
+    let s = autopilot_test_state([
+        autopilot_test_task("t1", "p", .Running, 7_300_001i64, .Some(.Od)),
+    ])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 0
+}
+
+test "paused launches nothing and only times out" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let paused = State { paused: true, tasks: [
+        autopilot_test_task("t1", "p", .Running, 7_000_000i64, .Some(.Od)),
+        autopilot_test_task("t2", "p", .Queued, 0i64, .None),
+    ] }
+    let acts = next(paused, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 1
+    match acts[0] {
+        .TimeOut { task } => assert task == "t1",
+        .Launch { .. } => assert false,
+        .AskForWork { .. } => assert false,
+    }
+}
+
+test "asking for work waits 30 minutes" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([])
+    let recent = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 8_260_000i64)
+    assert recent.len() == 0
+    let due = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 8_200_000i64)
+    assert due.len() == 1
+    match due[0] {
+        .AskForWork { slots } => assert slots == 10,
+        .Launch { .. } => assert false,
+        .TimeOut { .. } => assert false,
+    }
+}
+
+test "a queue at least as long as the free slots does not ask" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([
+        autopilot_test_task("t0", "p0", .Queued, 0i64, .None),
+        autopilot_test_task("t1", "p1", .Queued, 0i64, .None),
+        autopilot_test_task("t2", "p2", .Queued, 0i64, .None),
+        autopilot_test_task("t3", "p3", .Queued, 0i64, .None),
+        autopilot_test_task("t4", "p4", .Queued, 0i64, .None),
+        autopilot_test_task("t5", "p5", .Queued, 0i64, .None),
+        autopilot_test_task("t6", "p6", .Queued, 0i64, .None),
+        autopilot_test_task("t7", "p7", .Queued, 0i64, .None),
+        autopilot_test_task("t8", "p8", .Queued, 0i64, .None),
+        autopilot_test_task("t9", "p9", .Queued, 0i64, .None),
+    ])
+    let acts = next(s, q, 5u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 5
+    for i in 0..acts.len() {
+        match acts[i] {
+            .Launch { .. } => {}
+            .AskForWork { .. } => assert false,
+            .TimeOut { .. } => assert false,
+        }
+    }
+}
+
+test "stale quota data launches nothing" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
+    let acts = next(s, q, 0u64, 0.0, 600_001i64, 10_000_000i64, 0i64)
+    assert acts.len() == 0
+}
+
+test "high load launches nothing" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
+    let acts = next(s, q, 0u64, 12.5, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 0
+}
+
+test "use now beats on pace and go comes last" {
+    let q: Vec<LaneQuota> = [
+        autopilot_test_quota(.Od, .OnPace),
+        autopilot_test_quota(.Codex, .UseNow),
+        autopilot_test_quota(.Go, .UseNow),
+    ]
+    let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 2
+    assert autopilot_test_lane(acts, 0) == Lane.Codex
+}
+
+test "go is picked only when nothing else has room" {
+    let q: Vec<LaneQuota> = [
+        autopilot_test_quota(.Od, .Throttle),
+        autopilot_test_quota(.Codex, .Throttle),
+        autopilot_test_quota(.Zai, .Throttle),
+        autopilot_test_quota(.Free, .Throttle),
+        autopilot_test_quota(.Claude, .Throttle),
+        autopilot_test_quota(.Go, .UseNow),
+    ]
+    let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 1
+    assert autopilot_test_lane(acts, 0) == Lane.Go
+}
+
+test "all lanes throttled launches nothing" {
+    let q: Vec<LaneQuota> = [
+        autopilot_test_quota(.Od, .Throttle),
+        autopilot_test_quota(.Codex, .Throttle),
+        autopilot_test_quota(.Go, .Throttle),
+    ]
+    let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 0
+}
+
+test "five workers on other lanes stop new launches" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([
+        autopilot_test_task("r1", "p1", .Running, 9_000_000i64, .Some(.Zai)),
+        autopilot_test_task("r2", "p2", .Running, 9_000_000i64, .Some(.Claude)),
+        autopilot_test_task("r3", "p3", .Running, 9_000_000i64, .Some(.Free)),
+        autopilot_test_task("r4", "p4", .Running, 9_000_000i64, .Some(.Free)),
+        autopilot_test_task("r5", "p5", .Running, 9_000_000i64, .Some(.Go)),
+        autopilot_test_task("q1", "p6", .Queued, 0i64, .None),
+    ])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 0
+}
+
+test "an unknown lane is never picked" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .Unknown)]
+    let s = autopilot_test_state([autopilot_test_task("t1", "p", .Queued, 0i64, .None)])
+    let acts = next(s, q, 0u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 0
+}
+
+test "outside od workers take od slots" {
+    let q: Vec<LaneQuota> = [autopilot_test_quota(.Od, .UseNow)]
+    let s = autopilot_test_state([
+        autopilot_test_task("t1", "p1", .Queued, 0i64, .None),
+        autopilot_test_task("t2", "p2", .Queued, 0i64, .None),
+        autopilot_test_task("t3", "p3", .Queued, 0i64, .None),
+    ])
+    let acts = next(s, q, 9u64, 0.0, 0i64, 10_000_000i64, 0i64)
+    assert acts.len() == 1
+    assert autopilot_test_lane(acts, 0) == Lane.Od
+}
