@@ -6,7 +6,274 @@ namespace bring
 @derive(Eq, Show)
 pub struct Sidebar { selected: str = "", search: str = "", searching: bool = false, archived: bool = false }
 
-pub fn sidebar_draw(w: Sidebar, snap: Snapshot, focused: bool, now_ms: i64, mut v: tui.View<Msg>) { () }
+/// ASCII lowercase copy of `s`, so title search ignores case.
+priv fn sidebar_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        let ch: u32 = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+        out.push_scalar(ch)
+    }
+    out
+}
+
+/// One uppercase letter for the chat's project, or `*` for all projects.
+priv fn sidebar_letter(project: str) -> str {
+    if project.len() == 0u64 { return "*" }
+    let b = project.byte(0u64)
+    let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    std.text.from_scalar(up.to_u32())
+}
+
+/// Count of archived chats, shown in the archived row.
+priv fn sidebar_archived_count(s: bringcore.State) -> u64 {
+    let n = 0u64
+    for i in 0..s.chats.len() {
+        if s.chats[i].archived { n += 1 }
+    }
+    n
+}
+
+/// Indices of the chats the sidebar shows now: archived or recents, filtered by search,
+/// newest activity first. Ties break on ID so the order is deterministic.
+priv fn sidebar_visible(s: bringcore.State, w: Sidebar) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(s.chats.len())
+    let q = sidebar_lower(w.search)
+    for i in 0..s.chats.len() {
+        let c = s.chats[i]
+        if c.archived != w.archived { continue }
+        if q.len() > 0u64 && !std.text.contains(sidebar_lower(c.title), q) { continue }
+        out.push(i)
+    }
+    out.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let ta = s.chats[a].last_ms
+        let tb = s.chats[b].last_ms
+        if ta > tb { return std.Ordering.Less }
+        if ta < tb { return std.Ordering.Greater }
+        std.text.cmp(s.chats[a].id, s.chats[b].id)
+    })
+    out
+}
+
+/// Position of the selected chat in `ids`, or `-1` when it is not visible.
+priv fn sidebar_selected_index(s: bringcore.State, ids: Vec<u64>, selected: str) -> i64 {
+    for i in 0..ids.len() {
+        if s.chats[ids[i]].id == selected { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Moves the selection one row, clamping at the ends. With no selection, a move forward
+/// selects the first row and a move back selects the last.
+priv fn sidebar_move(mut w: Sidebar, s: bringcore.State, delta: i64) {
+    let ids = sidebar_visible(s, w)
+    let n = ids.len()
+    if n == 0u64 {
+        w.selected = ""
+        return
+    }
+    let cur = sidebar_selected_index(s, ids, w.selected)
+    let next: i64 = if cur < 0i64 {
+        if delta >= 0i64 { 0i64 } else { n.to_i64() - 1i64 }
+    } else {
+        let raw = cur + delta
+        if raw < 0i64 { 0i64 } else if raw >= n.to_i64() { n.to_i64() - 1i64 } else { raw }
+    }
+    w.selected = s.chats[ids[next.to_u64()]].id.clone()
+}
+
+/// ID that a new, archive or open action applies to: the selection when visible, else the
+/// first visible row, else empty.
+priv fn sidebar_effective_id(s: bringcore.State, w: Sidebar) -> str {
+    let ids = sidebar_visible(s, w)
+    if ids.is_empty() { return "" }
+    if w.selected.len() > 0u64 {
+        for i in 0..ids.len() {
+            if s.chats[ids[i]].id == w.selected { return s.chats[ids[i]].id.clone() }
+        }
+    }
+    s.chats[ids[0u64]].id.clone()
+}
+
+/// Project behind `id`, or empty when there is no such chat.
+priv fn sidebar_project_of(s: bringcore.State, id: str) -> str {
+    if id.len() == 0u64 { return "" }
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == id { return s.chats[i].project.clone() }
+    }
+    ""
+}
+
+/// One visible marker for a task state.
+priv fn sidebar_task_mark(state: bringcore.TaskState) -> str {
+    match state {
+        bringcore.TaskState.Queued => ".",
+        bringcore.TaskState.Running => ">",
+        bringcore.TaskState.Checking => "~",
+        bringcore.TaskState.Ready => "!",
+        bringcore.TaskState.Failed => "x",
+        bringcore.TaskState.Stopped => "-",
+        bringcore.TaskState.Merged => "=",
+    }
+}
+
+/// Ink for the task marker, by how urgent the state is.
+priv fn sidebar_task_color(state: bringcore.TaskState, th: tui.Theme) -> tui.Color {
+    match state {
+        bringcore.TaskState.Running => th.accent.foreground,
+        bringcore.TaskState.Checking => th.link.foreground,
+        bringcore.TaskState.Ready => th.warn.foreground,
+        bringcore.TaskState.Failed => th.danger.foreground,
+        _ => th.quiet.foreground,
+    }
+}
+
+/// How long a running task has been going, as `Nm`, or empty when not measurable.
+priv fn sidebar_age(now_ms: i64, started_ms: i64) -> str {
+    if started_ms <= 0i64 || now_ms <= started_ms { return "" }
+    let mins = (now_ms - started_ms) / 60000i64
+    if mins < 1i64 { return "<1m" }
+    let out = std.text.with_capacity(8u64)
+    out.push_i64(mins)
+    out.push("m")
+    out
+}
+
+/// Whether typed key `code` (or its unmodified base `key`) is `want`.
+priv fn sidebar_is_char(code: u32, key: u32, want: u32) -> bool {
+    if tui.engine.lower_ascii(code) == want { return true }
+    key != 0u32 && tui.engine.lower_ascii(key) == want
+}
+
+/// Handles one key press while the sidebar has focus. Unknown keys return nothing and let
+/// the rest of the app act.
+priv fn sidebar_key_press(mut w: Sidebar, s: bringcore.State, code: u32, mods: u8, key: u32) -> Option<Msg> {
+    let ctrl = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0u8
+    if w.searching {
+        if code == terminal.KEY_ESCAPE {
+            w.searching = false
+            w.search = ""
+            return .None
+        }
+        if code == terminal.KEY_ENTER {
+            w.searching = false
+            return .None
+        }
+        if code == terminal.KEY_BACKSPACE {
+            let cur = w.search.clone()
+            let n = cur.len()
+            if n > 0u64 {
+                let cut = std.text.floor_char_boundary(cur, n - 1u64)
+                w.search = cur[0u64..cut].clone()
+            }
+            return .None
+        }
+        if !ctrl && code >= 32u32 && code < 127u32 {
+            w.search.push(std.text.from_scalar(code))
+        }
+        return .None
+    }
+    if ctrl { return .None }
+    if code == terminal.KEY_UP || sidebar_is_char(code, key, 'k') {
+        sidebar_move(mut w, s, -1i64)
+        return .None
+    }
+    if code == terminal.KEY_DOWN || sidebar_is_char(code, key, 'j') {
+        sidebar_move(mut w, s, 1i64)
+        return .None
+    }
+    if code == terminal.KEY_ENTER {
+        let id = sidebar_effective_id(s, w)
+        if id.len() == 0u64 { return .None }
+        w.selected = id.clone()
+        return .Some(Msg.Open { chat: id })
+    }
+    if code == '/' {
+        w.searching = true
+        w.search = ""
+        return .None
+    }
+    if sidebar_is_char(code, key, 'n') {
+        let project = sidebar_project_of(s, sidebar_effective_id(s, w))
+        return .Some(Msg.Send { cmd: Cmd.NewChat { project, text: "" } })
+    }
+    if sidebar_is_char(code, key, 'e') {
+        let id = sidebar_effective_id(s, w)
+        if id.len() == 0u64 { return .None }
+        return .Some(Msg.Send { cmd: Cmd.Archive { chat: id, on: !w.archived } })
+    }
+    if sidebar_is_char(code, key, 't') {
+        w.archived = !w.archived
+    }
+    .None
+}
+
+pub fn sidebar_draw(w: Sidebar, snap: Snapshot, focused: bool, now_ms: i64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let ids = sidebar_visible(snap.state, w)
+    let heading = if w.archived { "ARCHIVED" } else { "RECENTS" }
+    let empty = if w.archived { "no archived chats" } else { "no chats" }
+    v.col_keyed("sidebar", width: .Fill, height: .Fill, background: th.sunken, padding: .x(1)) { v =>
+        if w.searching {
+            v.row_keyed("sidebar-search", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text("/", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+                v.text_untrusted(w.search, foreground: th.text.foreground, width: .Fill)
+            }
+        } else {
+            v.text(heading, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        }
+        if ids.is_empty() {
+            v.text(empty, foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true)
+        }
+        for i in 0..ids.len() {
+            let c = snap.state.chats[ids[i]]
+            let selected = c.id == w.selected
+            let row_bg: tui.Color = if selected {
+                if focused { th.selected } else { th.raised }
+            } else {
+                th.sunken
+            }
+            v.row_keyed("sidebar-chat-${c.id}", width: .Fill, height: .fixed(1), gap: 1, background: row_bg, padding: .x(1)) { v =>
+                v.badge(sidebar_letter(c.project), tui.Style {
+                    foreground: th.accent.foreground,
+                    background: th.raised,
+                    attributes: th.accent.attributes,
+                })
+                v.text_untrusted(c.title, foreground: th.text.foreground, width: .Fill, bold: selected)
+                if c.unread > 0u64 {
+                    v.text("•", foreground: th.accent.foreground, attributes: th.accent.attributes)
+                }
+            }
+        }
+        let archived_n = sidebar_archived_count(snap.state)
+        v.row_keyed("sidebar-archived", width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+            v.text(" Archived ${archived_n}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
+        v.divider(foreground: th.border)
+        v.text("TASKS", foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        if snap.state.tasks.is_empty() {
+            v.text("no tasks", foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true)
+        }
+        for i in 0..snap.state.tasks.len() {
+            let t = snap.state.tasks[i]
+            let mark = sidebar_task_mark(t.state)
+            let ink = sidebar_task_color(t.state, th)
+            let age = if t.state is bringcore.TaskState.Running { sidebar_age(now_ms, t.started_ms) } else { "" }
+            v.row_keyed("sidebar-task-${t.id}", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1)) { v =>
+                v.text(mark, foreground: ink, bold: true)
+                v.text_untrusted(t.title, foreground: th.text.foreground, width: .Fill, bold: t.state is bringcore.TaskState.Ready)
+                if age.len() > 0u64 {
+                    v.text(age, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+                }
+            }
+        }
+    }
+}
 
 /// Handles a key and returns what the app must do. Moving the selection returns nothing.
-pub fn sidebar_key(mut w: Sidebar, snap: Snapshot, ev: terminal.Event) -> Option<Msg> { .None }
+pub fn sidebar_key(mut w: Sidebar, snap: Snapshot, ev: terminal.Event) -> Option<Msg> {
+    if ev is terminal.Event.Key { code, mods, kind, key, us_key: _ } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        return sidebar_key_press(mut w, snap.state, code, mods, key)
+    }
+    .None
+}

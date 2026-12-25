@@ -1,0 +1,233 @@
+/// Tests for the sidebar card: list, search, selection and keys.
+namespace bring
+
+priv fn sidebar_test_chat(
+    id: str,
+    title: str,
+    project: str,
+    last_ms: i64,
+    archived: bool,
+    unread: u64,
+) -> bringcore.Chat {
+    bringcore.Chat {
+        id: id.clone(),
+        title: title.clone(),
+        project: project.clone(),
+        archived,
+        last_ms,
+        brain: bringcore.Brain { lane: .Claude, model: "sonnet", effort: "low" },
+        unread,
+    }
+}
+
+priv fn sidebar_test_task(id: str, title: str, state: bringcore.TaskState, started_ms: i64) -> bringcore.Task {
+    bringcore.Task {
+        id: id.clone(),
+        chat: "",
+        project: "fondly",
+        title: title.clone(),
+        brief: "",
+        check: "true",
+        state,
+        started_ms,
+    }
+}
+
+priv fn sidebar_test_snap(chats: Vec<bringcore.Chat>, tasks: Vec<bringcore.Task>) -> Snapshot {
+    Snapshot { state: bringcore.State { chats: chats.clone(), tasks: tasks.clone() } }
+}
+
+priv fn sidebar_test_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+priv fn sidebar_test_two_chats() -> Snapshot {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Alpha", "fondly", 100i64, false, 0u64))
+    chats.push(sidebar_test_chat("c2", "Beta", "ranger", 300i64, false, 0u64))
+    sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+}
+
+test "sidebar_recents_sort_by_last_activity" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar {}
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 0i64, mut v) }
+    assert std.text.contains(app.row(0u64), "RECENTS")
+    assert std.text.contains(app.row(1u64), "Beta")
+    assert std.text.contains(app.row(2u64), "Alpha")
+}
+
+test "sidebar_project_letter_and_all_projects_star" {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Fondly fix", "fondly", 300i64, false, 0u64))
+    chats.push(sidebar_test_chat("c2", "Anywhere", "", 200i64, false, 0u64))
+    let snap = sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+    let w = Sidebar {}
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 0i64, mut v) }
+    assert std.text.contains(app.row(1u64), "F")
+    assert std.text.contains(app.row(2u64), "*")
+}
+
+test "sidebar_unread_dot" {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Has unread", "fondly", 300i64, false, 3u64))
+    chats.push(sidebar_test_chat("c2", "All read", "fondly", 200i64, false, 0u64))
+    let snap = sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+    let w = Sidebar {}
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 0i64, mut v) }
+    assert std.text.contains(app.row(1u64), "•")
+    assert !std.text.contains(app.row(2u64), "•")
+}
+
+test "sidebar_archived_count_and_recents_filter" {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Current", "fondly", 300i64, false, 0u64))
+    chats.push(sidebar_test_chat("a1", "Retired", "fondly", 200i64, true, 0u64))
+    chats.push(sidebar_test_chat("a2", "Stored", "fondly", 100i64, true, 0u64))
+    let snap = sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+    let w = Sidebar {}
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 0i64, mut v) }
+    assert app.contains("Archived 2")
+    assert !app.contains("Retired")
+    assert app.contains("Current")
+}
+
+test "sidebar_search_filters_titles_case_insensitive" {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Sidebar polish", "fondly", 300i64, false, 0u64))
+    chats.push(sidebar_test_chat("c2", "Alpha", "fondly", 200i64, false, 0u64))
+    let snap = sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+    let w = Sidebar {}
+    let _ = sidebar_key(mut w, snap, sidebar_test_key('/'))
+    let _ = sidebar_key(mut w, snap, sidebar_test_key('S'))
+    let _ = sidebar_key(mut w, snap, sidebar_test_key('I'))
+    let _ = sidebar_key(mut w, snap, sidebar_test_key('D'))
+    assert w.searching
+    assert w.search == "SID"
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 0i64, mut v) }
+    assert app.contains("Sidebar polish")
+    assert !app.contains("Alpha")
+}
+
+test "sidebar_search_escape_clears_and_enter_keeps" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar { searching: true, search: "bet" }
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_ENTER))
+    assert !w.searching
+    assert w.search == "bet"
+    let _ = sidebar_key(mut w, snap, sidebar_test_key('/'))
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_ESCAPE))
+    assert !w.searching
+    assert w.search == ""
+}
+
+test "sidebar_search_backspace_drops_one_grapheme" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar { searching: true, search: "betx" }
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_BACKSPACE))
+    assert w.search == "bet"
+}
+
+test "sidebar_new_key_uses_selected_project" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar { selected: "c1" }
+    let msg = sidebar_key(mut w, snap, sidebar_test_key('n'))
+    assert msg == .Some(Msg.Send { cmd: Cmd.NewChat { project: "fondly", text: "" } })
+}
+
+test "sidebar_archive_key_archives_and_restores" {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Current", "fondly", 300i64, false, 0u64))
+    chats.push(sidebar_test_chat("a1", "Retired", "fondly", 200i64, true, 0u64))
+    let snap = sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+    let w = Sidebar { selected: "c1" }
+    let msg = sidebar_key(mut w, snap, sidebar_test_key('e'))
+    assert msg == .Some(Msg.Send { cmd: Cmd.Archive { chat: "c1", on: true } })
+    let w2 = Sidebar { selected: "a1", archived: true }
+    let msg2 = sidebar_key(mut w2, snap, sidebar_test_key('e'))
+    assert msg2 == .Some(Msg.Send { cmd: Cmd.Archive { chat: "a1", on: false } })
+}
+
+test "sidebar_enter_opens_selected" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar { selected: "c2" }
+    let msg = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_ENTER))
+    assert msg == .Some(Msg.Open { chat: "c2" })
+    assert w.selected == "c2"
+}
+
+test "sidebar_selection_kept_by_id_across_reorder" {
+    let old = Vec.new<bringcore.Chat>()
+    old.push(sidebar_test_chat("c1", "One", "fondly", 300i64, false, 0u64))
+    old.push(sidebar_test_chat("c2", "Two", "fondly", 200i64, false, 0u64))
+    old.push(sidebar_test_chat("c3", "Three", "fondly", 100i64, false, 0u64))
+    let snap_old = sidebar_test_snap(old, Vec.new<bringcore.Task>())
+    let w = Sidebar { selected: "c2" }
+    let _ = sidebar_key(mut w, snap_old, sidebar_test_key(terminal.KEY_DOWN))
+    assert w.selected == "c3"
+    let new = Vec.new<bringcore.Chat>()
+    new.push(sidebar_test_chat("c2", "Two", "fondly", 300i64, false, 0u64))
+    new.push(sidebar_test_chat("c1", "One", "fondly", 200i64, false, 0u64))
+    new.push(sidebar_test_chat("c3", "Three", "fondly", 100i64, false, 0u64))
+    let snap_new = sidebar_test_snap(new, Vec.new<bringcore.Task>())
+    let w2 = Sidebar { selected: "c2" }
+    let _ = sidebar_key(mut w2, snap_new, sidebar_test_key(terminal.KEY_DOWN))
+    assert w2.selected == "c1"
+}
+
+test "sidebar_moves_selection_with_clamp" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar {}
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_DOWN))
+    assert w.selected == "c2"
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_DOWN))
+    assert w.selected == "c1"
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_UP))
+    assert w.selected == "c2"
+    let _ = sidebar_key(mut w, snap, sidebar_test_key(terminal.KEY_UP))
+    assert w.selected == "c2"
+}
+
+test "sidebar_archived_view_toggle" {
+    let chats = Vec.new<bringcore.Chat>()
+    chats.push(sidebar_test_chat("c1", "Current", "fondly", 300i64, false, 0u64))
+    chats.push(sidebar_test_chat("a1", "Retired", "fondly", 200i64, true, 0u64))
+    let snap = sidebar_test_snap(chats, Vec.new<bringcore.Task>())
+    let w = Sidebar {}
+    let _ = sidebar_key(mut w, snap, sidebar_test_key('t'))
+    assert w.archived
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 0i64, mut v) }
+    assert std.text.contains(app.row(0u64), "ARCHIVED")
+    assert app.contains("Retired")
+    assert !app.contains("Current")
+}
+
+test "sidebar_tasks_show_marker_and_age" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(sidebar_test_task("t1", "Sidebar fix", .Running, 120000i64))
+    tasks.push(sidebar_test_task("t2", "Merge me", .Ready, 0i64))
+    let snap = sidebar_test_snap(Vec.new<bringcore.Chat>(), tasks)
+    let w = Sidebar {}
+    let app = tui.TestApp.new<Msg>(40u16, 12u16)
+    app.draw { mut v => sidebar_draw(w, snap, true, 180000i64, mut v) }
+    assert app.contains("Sidebar fix")
+    assert app.contains("1m")
+    assert app.contains("Merge me")
+    assert app.contains("!")
+}
+
+test "sidebar_ignores_non_key_and_key_release" {
+    let snap = sidebar_test_two_chats()
+    let w = Sidebar { selected: "c1" }
+    let _ = sidebar_key(mut w, snap, terminal.Event.Focus { gained: true })
+    assert w.selected == "c1"
+    let rel = terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_RELEASE }
+    let msg = sidebar_key(mut w, snap, rel)
+    assert msg.is_none()
+}
