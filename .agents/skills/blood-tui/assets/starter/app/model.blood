@@ -1,0 +1,41 @@
+/// The logic. Nothing here touches the terminal.
+namespace starter
+
+@derive(Eq, Show, std.Json)
+pub struct Item { name: str }
+
+@derive(Eq, Show)
+pub enum Mode { Tui, Json, Help, Bad { arg: str } }
+
+@derive(Eq, Show)
+pub struct Args { mode: Mode = .Tui, path: str = "." }
+
+pub fn parse_args(args: Vec<str>) -> Args {
+    let out = Args {}
+    for a in args {
+        if a == "--json" { out.mode = .Json }
+        else if a == "--help" || a == "-h" { return Args { mode: .Help } }
+        else if a.starts_with("-") { return Args { mode: .Bad { arg: a.clone() } } }
+        else { out.path = a.clone() }
+    }
+    out
+}
+
+/// Replace this with your own data.
+pub fn load(path: str) -> Vec<Item> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<Item> = []
+    for e in std.sys.Fs.list(path)? { items.push(Item { name: e.name.clone() }) }
+    items.sort_by({ (a: Item, b: Item) -> Ordering => a.name.cmp(b.name) })
+    items
+}
+
+pub struct State { items: Vec<Item>, at: u64 = 0 }
+
+pub fn State.move_by(mut s: State, delta: i64) {
+    if s.items.is_empty() { return }
+    let last = s.items.len().to_i64() - 1
+    s.at = std.num.clamp(s.at.to_i64() + delta, 0, last).to_u64()
+}
+
+/// The first row to draw, so that row `at` is on a screen of `rows` rows.
+pub fn first_row(at: u64, rows: u64) -> u64 { if rows == 0 || at < rows { 0 } else { at - rows + 1 } }

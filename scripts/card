@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs one eco worker on one plan card, in its own worktree and branch.
+set -euo pipefail
+usage() { echo 'usage: scripts/card CARD [--retry-note "TEXT" | --tree-only]   (exit code is the worker'"'"'s)
+  --tree-only  make the worktree and print its path, but start no worker'; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; '') usage >&2; exit 2 ;; esac
+card=$1; shift
+root=$(cd "$(dirname "$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir)")" && pwd)
+cd "$root"
+grep -q "^\*\*\`$card\`\*\*" plans/bring.md || { echo "error: no card $card in the plan" >&2; exit 2; }
+[ "${1:-}" = --tree-only ] || command -v handoff-sa >/dev/null || { echo "error: handoff-sa is not on PATH" >&2; exit 2; }
+tree=.worktrees/bring-$card
+[ -d "$tree" ] || git worktree add -q "$tree" -b "bring-$card"
+[ -e "$tree/.ref" ] || ln -s "$root/.ref" "$tree/.ref"
+"$tree/scripts/vendor"
+[ "${1:-}" != --tree-only ] || { echo "$root/$tree"; exit 0; }
+export PATH="$HOME/.blood/bin:$PATH"
+exec handoff-sa plans/bring.md "$card" --dir "$root/$tree" "$@"

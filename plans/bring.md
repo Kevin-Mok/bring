@@ -1,0 +1,321 @@
+# bring: one place to run every coding agent
+
+Workers: read `prompts/bring-card.md` first. Your card ID is in your launch message.
+
+## Context
+
+Kevin runs agents on seven quota lanes and coordinates them by hand. Firstmate does part of this, but it is bash plus tmux and its December tasks are parked. quotarev already knows which lane has quota left; nothing acts on it.
+
+`bring` is a small Blood program that does. Kevin is the CEO and keeps many short chats with the CTO, one per topic. The CTO runs project leads, and leads launch workers. A daemon keeps lanes busy using quotarev, without spending tokens on supervision.
+
+**Done means:** `bring` opens a terminal UI with a sidebar of chats; idle lanes pick up work on their own; the same chats open in a desktop window and on the Pixel 9 over Tailscale; Firstmate is retired.
+
+**Decided by Kevin**
+- Replace Firstmate, not wrap it.
+- CTO starts on Claude and can switch to Codex, 1214 or Z.ai in any chat.
+- Fully automatic: the CTO invents and launches work across projects.
+- Blood's own `tui`, not OpenTUI.
+- Name and command: `bring`.
+- Many CTO chats, one per topic, so none grows long enough to lose track. The phone home screen follows the OpenCode Android app.
+
+**Defaults I chose (say so if one is wrong)**
+- "Fully automatic" covers inventing, launching, testing and retrying. **Merging to main waits for one keypress from Kevin**, unless a project is set to `merge = "auto"`.
+- New repo `/home/kevin/coding/bring`. quotarev is public, and this holds private project names, so it stays separate and private.
+- Autopilot projects at the start: `quotarev`, `fondly`, `ranger-tui`, `ranger-blood`, `portfolio-site`, `ai-blog`, `twitter-cap-bot`, `job-search-discord-mvp`. Never `personal-context`. Others join with `bring project add`.
+
+## Facts checked (2026-12-24)
+
+| Fact | Effect |
+|---|---|
+| Blood 0.0.22 and Clang 19 are installed. Blood is pre-alpha, with four releases (0.0.19 to 0.0.22) between Dec 22 and 24 | Pin `0.0.22`. Update only as its own task |
+| Blood ships `tui`, `ui`, `ui.web`, `http`, `pty`, and `std.sys.spawn_io` (two-way child pipes) | No FFI of our own |
+| `ranger-blood` is Kevin's, with working `scripts/{cc,vendor,check,card,merge-card}` and a `blood-tui` skill | Copy and rename them |
+| Claude, Codex, OpenCode and agy all print one JSON object per line when headless | One runner, four small parsers |
+| `opencode run` uses the background server by default, so its tools would run outside a sandbox | Always pass `--standalone` |
+| Worker sessions fill Recents in Kevin's OpenCode app today. `opencode run --archived` keeps a session out of the lists | Always pass `--archived` |
+| `bwrap` 0.9.0 works here without root | Every agent runs sandboxed |
+| Blood's web renderer falls back from WebGPU to Canvas 2D, and handles touch pointers | One UI for desktop and phone is plausible. Not proven on a phone |
+| Crypt, Anomaly's own Blood mail app, uses a TypeScript page for browsers instead of `ui.web` | Prove `ui.web` with a spike before building on it |
+| Tailscale HTTPS works. Port 443 already serves `127.0.0.1:8787` | Use 8443. Leave 443 alone |
+| 9 eco workers are running and load is about 14 on 12 cores | Launch limits must count other sessions |
+| Firstmate has 16 task records with worktrees, some unfinished | Retiring it deletes nothing |
+
+## Prior art
+
+| Project | License | Borrow | Avoid |
+|---|---|---|---|
+| `kunchenguid/firstmate` | MIT | Task briefs, "a status line is an event, not the truth", never discard unlanded work | tmux scraping, 6,000-line spawn script |
+| `himkt/cafleet` | MIT | Durable messages between agents | tmux or herdr dependency |
+| `anomalyco/opencode-rune` | MIT | Session timeline and sidebar layout | Rust/Rune code |
+| `anomalyco/crypt` | none stated | Idea only: one server, native window, browser page | Its code |
+| `Kevin-Mok/ranger-blood` | MIT | Build scripts, Blood skill, card workflow | - |
+
+## Design
+
+```text
+ bring (terminal)   bring-gui (window)   phone browser
+        \                 |                /  https :8443 (tailnet only)
+         +----- bring serve (daemon, 127.0.0.1:7410) ------+
+         | event log -> state -> autopilot -> runner       |
+         +---- quotarev --json (every 30 s) ---------------+
+              |          |          |         |
+           claude     codex     opencode     agy      each in bwrap + its own worktree
+                             (zai, od, go, free)
+```
+
+- **Event log is the truth.** Everything is one line in `~/.local/state/bring/events.jsonl`. State is rebuilt by replaying it, so a restart loses nothing.
+- **Agents drive the daemon with the `bring` command**, not MCP. Every harness has a shell, so switching brains needs no setup.
+- **Switching brain:** the daemon owns the transcript. A switch starts a new session on the new lane, opened with the last 20 turns and the open tasks. The same step runs by itself when a chat passes 50k context tokens.
+- **Chats are cheap and separate.** Each has its own transcript, session and brain, a title, and a project or "all projects". A chat tied to a project is that project's lead. A lead's final reply goes to the chat that messaged it.
+- **Chats agree without sharing transcripts.** Each turn starts with a brief of at most 1,000 tokens, built by the daemon: running and waiting tasks, lanes, and the last 30 notes. The CTO records a decision with `bring note`, and every other chat sees it on its next turn.
+- **Results come back to the chat that asked.** A task remembers its chat. Autopilot planning uses a fresh chat each time, archived when it ends, so it never fills yours.
+- **Clients poll** `GET /v1/events?since=N` every 100 ms while something is streaming, otherwise every second. No SSE or WebSocket code. Typing is handled locally, so it never waits for this.
+
+**Terminal**
+
+```text
+ RECENTS          | Sidebar polish   claude sonnet low | LANES
+ F Sidebar polish | you   get fondly's sidebar done    | od      push  4/10
+ Q Reload bug   o | cto   Two tasks queued. sidebar-   | codex   push  1/2
+ * Plan next week |       fix is running on od.        | zai     use   0/1
+   Archived 12    |                                    | claude  pace  1/1
+ TASKS            |                                    | go      stop  0
+ > sidebar-fix 2m |                                    |
+ ! merge-me       | > _                                | INBOX 1
+ n new  / find  e archive  b brain  a approve  x stop  p pause  ? help
+```
+
+The letter is the chat's project; `*` means all projects. Below 100 columns the right panel hides; below 60 only one pane shows.
+
+**Phone**, following the OpenCode Android drawer: "Home" title with a search button; an Inbox row and an Archived row, each with a count; then Recents, newest first, one line each with the project's letter badge, a title that fades out, and a dot when unread. "New chat" sits bottom left and settings bottom right, both always in reach. Tapping a chat opens it full screen; swiping from the left edge brings the drawer back. It installs to the home screen from Chrome. The window shows the same drawer as a fixed sidebar.
+
+**Which lane gets a job:** drop lanes marked THROTTLE or with no free slot, then prefer `USE NOW`, then `SURPLUS`, then `ON PACE`.
+
+| Lane | Model | Slots | Extra rule |
+|---|---|---|---|
+| `od` | `opendesign/deepseek-v4.1-flash-eco` | 10 | Subtract eco workers from other sessions |
+| `codex` | `codex.model` from quotarev | 2 | - |
+| `zai` | `zai-coding-plan/glm-5.4`, variant `low` | 1 | Only when `zai_eligible` |
+| `free` | `opencode/deepseek-v4.1-flash-free` | 2 | Only when `free_pool.status` is `FREE` |
+| `claude` | `sonnet`, effort `low` | 1 | Chats come first |
+| `agy` | `gemini-helium-low` | 1 | - |
+| `go` | `opencode-go/deepseek-v4.1-flash` | 1 | Last resort |
+
+No launch when 1-minute load is above 12, when quota data is older than 10 minutes, or while paused. At most 5 workers when any is not `od`.
+
+**Autopilot:** every 5 seconds, fill free slots from the queue. If the queue is shorter than the free slots, ask the CTO for more tasks, at most once per 30 minutes. A task needs a `check` command, or it is refused. A failed check gets one retry with the failure text, then goes to the inbox.
+
+**Safety**
+
+| Risk | Guard |
+|---|---|
+| An unattended agent damages files | `bwrap`: whole disk read-only except its worktree, the repo's `.git` and the harness's own state |
+| An agent pushes or publishes | `~/.ssh`, `~/.config/gh`, `/run/user` and `SSH_AUTH_SOCK` are hidden. Only the daemon pushes |
+| An agent approves its own merge | Two tokens. The one that can approve is hidden from the sandbox |
+| An agent moves `main` through the shared `.git` | The daemon compares `main` before and after. If it moved, the task fails and goes to the inbox |
+| A web page calls the daemon | Loopback only, and every request needs a token |
+| Runaway usage | Slots above, 45 minutes per task, `p` pauses everything |
+
+The sandbox does not block the network, so an agent can still send project text to its own provider, as it does today.
+
+## Contract
+
+Bootstrap writes these to `core/types.blood`, makes them compile, and commits before any card starts. If the compiler refuses a derive, bootstrap changes the type, never a card.
+
+```blood
+namespace bringcore
+
+pub enum Lane { Od, Codex, Zai, Free, Claude, Agy, Go }
+pub enum Status { UseNow, Surplus, OnPace, Throttle, Unknown }
+pub enum TaskState { Queued, Running, Checking, Ready, Failed, Stopped, Merged }
+pub enum Merge { Ask, Auto }
+pub enum Mode { Local, Pr }
+pub enum Kind { ChatMade, ChatTitled, ChatArchived, ChatRestored, NoteAdded, UserSaid, AgentText, AgentTool, SessionSet, Usage, TurnDone, TurnFailed, BrainSet,
+                TaskAdded, TaskStarted, TaskPassed, TaskFailed, TaskStopped, TaskMerged, Paused, Resumed }
+
+pub struct Brain { pub lane: Lane, pub model: str, pub effort: str }
+pub struct Event { pub seq: u64, pub at_ms: i64, pub kind: Kind, pub chat: str, pub task: str, pub text: str }
+pub struct Task { pub id: str, pub chat: str, pub project: str, pub title: str, pub brief: str, pub check: str,
+                  pub state: TaskState, pub lane: Option<Lane>, pub tries: u64, pub started_ms: i64, pub note: str }
+pub struct Chat { pub id: str, pub title: str, pub project: str, pub archived: bool, pub last_ms: i64,
+                  pub brain: Brain, pub session: str, pub context_tokens: u64,
+                  pub busy: bool, pub unread: u64, pub turns: Vec<Event> }
+pub struct Project { pub name: str, pub path: str, pub mode: Mode, pub merge: Merge, pub autopilot: bool }
+pub struct State { pub seq: u64, pub paused: bool, pub notes: Vec<str>, pub chats: Vec<Chat>, pub tasks: Vec<Task> }
+pub struct LaneQuota { pub lane: Lane, pub status: Status, pub five_hour_left: f64, pub week_left: f64, pub model: str }
+pub enum Out { Session(str), Text(str), Tool(str), Usage(u64), Done, Failed(str) }
+pub enum Act { Launch { task: str, brain: Brain }, AskForWork { slots: u64 }, TimeOut { task: str } }
+```
+
+JSON field names match the Blood names. An empty `project` on a chat means all projects. `TaskAdded.text` holds the task as JSON; `BrainSet.text` holds the brain as JSON; `Usage.text` holds the context token count.
+
+**HTTP**, JSON in and out, `Authorization: Bearer TOKEN`:
+
+| Call | Token | Does |
+|---|---|---|
+| `GET /v1/state` | either | Full state plus lanes |
+| `GET /v1/events?since=N` | either | Events after N, at most 500 |
+| `POST /v1/chat {project,text}` | either | Start a chat, returns its ID |
+| `POST /v1/title {chat,title}` | either | Rename a chat |
+| `POST /v1/archive {chat,on}` | owner | Archive or restore a chat |
+| `POST /v1/note {text}` | either | Record a decision for all chats |
+| `POST /v1/say {chat,text}` | either | Send a message |
+| `POST /v1/task {chat,project,title,brief,check}` | either | Queue a task |
+| `POST /v1/stop {task}` | either | Stop a task |
+| `POST /v1/brain {chat,lane}` | owner | Switch brain |
+| `POST /v1/approve {task}` | owner | Merge |
+| `POST /v1/pause {on}` | owner | Pause or resume launches |
+
+**Commands:** `bring` (UI), `bring serve`, `bring status [--json]`, `bring chat new|list|title|archive`, `bring say CHAT TEXT [--wait]`, `bring note TEXT`, `bring task add PROJECT --title T --brief B --check CMD`, `bring task list|show|stop`, `bring approve TASK`, `bring brain CHAT LANE`, `bring pause|resume`, `bring project add|list|remove`. Exit codes: 0 done, 1 failed, 2 bad usage, 3 daemon not running.
+
+**Files:** `~/.config/bring/projects.json`; state in `~/.local/state/bring/` (`events.jsonl`, `agent.token`, `owner/token` mode 0600, `worktrees/TASK`). Branches are named `bring/TASK`.
+
+## Bootstrap (orchestrator, before any worker)
+
+1. `git init` in `/home/kevin/coding/bring`; copy this plan to `plans/bring.md`; write `prompts/bring-card.md` from ranger-blood's; commit `docs(plan): add bring`. Create the **private** GitHub repo `Kevin-Mok/bring` and push. *Approving this plan approves that.*
+2. Copy ranger-blood's five scripts and the `blood-tui` skill, rename paths, add `http`, `tls`, `schedule`, `html` and their dependencies to `scripts/vendor`.
+3. Write the workspace: `core` (`bringcore`), `app/bring`, `app/gui`; types above; one stub per card; MIT `LICENSE`.
+4. Record `tests/fixtures/{claude,codex,opencode,agy}.jsonl` by sending each CLI one tiny prompt that uses one tool, plus one failed run each. Save a trimmed `quotarev.json`. *This uses a little quota on each lane.*
+5. **Spikes. Stop and report if one of the first three fails after 3 attempts.**
+   - `spawn_io` streams 10 children at once while the HTTP server still answers.
+   - A `tui` chat with 5,000 messages stays responsive while text streams in.
+   - Claude, Codex and `opencode run --standalone` each finish a turn inside `bwrap`.
+   - `ui.web` on the Pixel 9: scroll, type with the on-screen keyboard, send. **If this one fails, `phone-page` replaces `gui-web`.**
+
+## Cards
+
+Rules: edit only the listed file and its `_tests.blood`. Write the tests first and see them fail against the stub. Done-check is `scripts/check FILE MIN`, expecting `PASS`. Report status, files, commands with exit codes, risks. Workers never push.
+
+### Swarm order (Kevin: "zerg 10 eco")
+
+Bootstrap commits every signature first, so cards build against stubs instead of waiting for each other. Never assert another card's output. Slots refill as soon as one frees.
+
+| Pool | Cards | Starts |
+|---|---|---|
+| A, 19 cards | all of wave 1, `runner`, `deliver`, `http-api`, `commands`, `tui-sidebar`, `tui-chat`, `tui-lanes`, `phone-link` | After bootstrap |
+| B | `daemon-loop`, `tui-join`, `gui-parts` | When pool A is merged |
+| C | `gui-window`, `gui-web` or `phone-page`, `discord-route` | After Kevin's daily-use checkpoint |
+
+`cto-rules` and `firstmate-retire` are the orchestrator's. `http-api` talks to a `Core` service (`send`, `snapshot`, `since`) that `daemon-loop` implements, so its tests use a fake one.
+
+### Wave 1: pure logic, all parallel
+
+**`event-log`** `core/log.blood`, min 5. `append(dir: str, e: Event)`, `load(dir: str) -> Vec<Event>`. Both need `Fs` and fail `IoError`. Append writes one line and syncs. Tests: round trip; missing file gives an empty list; a cut-off last line is dropped; a bad middle line fails with its line number; newlines in text survive. Commit `feat(core): add event log`.
+
+**`state-fold`** `core/state.blood`, min 13. `apply(mut s: State, e: Event)`, `replay(es: Vec<Event>) -> State`. An event with `seq <= s.seq` is ignored. `ChatMade` creates a chat with Claude `sonnet` `low`; its title is the first 40 characters of its first message until `ChatTitled`. A new message restores an archived chat. `BrainSet` clears `session`. `notes` keeps the last 30. `brief(s: State, chat: str) -> str` builds the shared brief, at most 4,000 bytes, dropping the oldest notes first. `turns` keeps the last 5,000. Tests: each task transition; a finished task ignores a late `TaskStarted`; duplicates; unread counts; pause and resume; archive and restore; the brief's size limit; one chat's text never appears in another's brief. Commit `feat(core): fold events into state`.
+
+**`quota-read`** `core/quota.blood`, min 6. `parse(json: str) -> Vec<LaneQuota>` fails `std.json.Bad`. Providers map `claude`, `zai`, `opencode-go` to `Go`, `opendesign` to `Od`, `codex`, `agy`; `free_pool` becomes `Free`. `zai_eligible: false` or an unavailable lane becomes `Throttle`. A status starting with `USE NOW` is `UseNow`; an unrecognised one is `Unknown`. A missing window reads 0. Tests use the fixture and each rule. Commit `feat(core): read quotarev state`.
+
+**`lane-pick`** `core/pick.blood`, min 10. `pick(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> Option<Brain>`, `free_slots(...same...) -> u64`. Rules are the lane table and limits above. Ties go to table order. `Unknown` is never picked. Tests: each limit, each status order, `go` only when nothing else fits, all throttled gives `.None`. Commit `feat(core): pick the lane for a job`.
+
+**`parse-claude`** `core/parse_claude.blood`, min 5. See "All parsers".
+
+**`parse-codex`** `core/parse_codex.blood`, min 5. See "All parsers".
+
+**`parse-opencode`** `core/parse_opencode.blood`, min 5. See "All parsers".
+
+**`parse-agy`** `core/parse_agy.blood`, min 5. See "All parsers".
+
+*All parsers:* `line(s: str) -> Vec<Out>`. Never fails: text that is not JSON, or an unknown event type, gives an empty list. A tool call becomes one short line such as `edit src/main.rs`. Tests use the recorded fixture, the failed run, a half line and an unknown type. Commit `feat(core): parse NAME output`.
+
+**`launch-line`** `core/launch.blood`, min 9. `command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command`. Builds `bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run/user`, hides `~/.ssh`, `~/.config/gh` and `~/.local/state/bring/owner`, unsets `SSH_AUTH_SOCK`, and binds the harness's own state read-write. `cwd` and `git_dir` are writable only when `worker`. The prompt goes in as one argument, never through a shell. Then the harness: `claude -p --output-format stream-json --verbose`, `codex exec --json`, `opencode run --standalone --archived --auto --format json`, or `agy-runner --output-format stream-json`, with model, effort and resume flags. Tests: every lane; resume and fresh; a prompt with quotes and a leading dash; a chat gets no writable project path. Commit `feat(core): build sandboxed launch commands`.
+
+**`autopilot-step`** `core/autopilot.blood`, min 9. `next(s: State, q: Vec<LaneQuota>, outside_od: u64, load1: f64, quota_age_ms: i64, now_ms: i64, last_ask_ms: i64) -> Vec<Act>`. Oldest queued task first, at most 2 running per project, `TimeOut` after 45 minutes, `AskForWork` at most every 30 minutes. Paused returns only `TimeOut`. Tests: each rule and an empty queue. Commit `feat(core): decide what to launch next`.
+
+**`worktree`** `core/tree.blood`, min 7. `add(repo: str, task: str, root: str) -> str`, `main_sha(repo: str) -> str`, `diff_stat(tree: str) -> str`, `land(repo: str, task: str)`, `drop_if_landed(repo: str, tree: str) -> bool`. `land` rebases, then fast-forwards; a conflict aborts and fails with the file names; it refuses if the main checkout has changes to the same files. `drop_if_landed` never uses `--force`. Tests use real Git in `TempDir`. Commit `feat(core): manage task worktrees`.
+
+### Wave 2: the daemon
+
+**`runner`** `app/bring/runner.blood`, min 7. `run_turn(...)` spawns with `spawn_io`, sends each parsed `Out` to one channel, and on stop sends SIGTERM then SIGKILL after 5 seconds to the whole process group. A turn that exits without `Done` is `TurnFailed` with the last 20 stderr lines. Tests use a shell script that replays fixtures. Commit `feat(bring): run agent turns`.
+
+**`daemon-loop`** `app/bring/daemon.blood`, min 9. Implements `Core`. One owner of `State`; reads commands, runner output, a quota tick (30 s) and an autopilot tick (5 s). After a worker finishes: run `check` in its worktree in the same sandbox, compare `main`, then `Ready`, retry once, or `Failed`. On start, tasks that were running go back to `Queued` with their worktree kept. Commit `feat(bring): add the daemon loop`.
+
+**`http-api`** `app/bring/api.blood`, min 15. The table above. Compare tokens in constant time. Body limit 1 MiB. Tests use `http.Call.Loopback`: every call, no token 401, agent token on an owner call 403, bad JSON 422, unknown task 404. Commit `feat(bring): serve the API`.
+
+**`commands`** `app/bring/cli.blood`, min 12. The commands above, with `--json`, plain output when piped, `NO_COLOR`. Commit `feat(bring): add commands`.
+
+**`deliver`** `app/bring/deliver.blood`, min 8. `Local`: land, push, drop the worktree. `Pr`: push the branch and `gh pr create` when a task becomes ready; on approval `gh pr merge` only if checks passed. A repo without a remote skips the push. A failed push leaves the task `Ready` with the reason. Tests use a bare local remote and a fake `gh`. Commit `feat(bring): merge and push approved work`.
+
+**`cto-rules`** `prompts/cto.md`, `prompts/lead.md`, `prompts/worker.md`. Who does what, the `bring` commands, title the chat on its first turn, record decisions with `bring note`, suggest a new chat when the topic changes, one task = one outcome + 1 to 4 files + a `check`, under 50k tokens. Never invent work for a project with 3 tasks waiting for approval. Replies follow the `caveman` skill. Done-check: `bring task add` accepts three tasks a live CTO wrote from these rules. Commit `feat: add agent instructions`.
+
+### Wave 3: terminal
+
+**`tui-sidebar`** `app/bring/ui_sidebar.blood`, min 9: recents by last activity, project letter, unread dot, archived count, search over titles, new and archive, tasks, selection kept by ID.
+
+**`tui-chat`** `app/bring/ui_chat.blood`, min 9: virtual list that follows the tail, multi-line composer, brain menu, all agent text drawn with `text_untrusted`.
+
+**`tui-lanes`** `app/bring/ui_lanes.blood`, min 6: lanes and inbox, approval shows the diff summary and names the task.
+
+Commits: `feat(tui): add sidebar`, `feat(tui): add chat`, `feat(tui): add lanes`.
+
+**`tui-join`** `app/bring/ui.blood`, `app/bring/main.blood`, min 9. Depends on the three above and `commands`. Polling task, keys from the sketch, `?` help, resize, "daemon not running" screen with the fix, `bring` piped prints status. Commit `feat(tui): join the terminal app`.
+
+**Checkpoint: Kevin uses this daily before wave 4 starts.** Install `bring.service` as a user service.
+
+### Wave 4: window and phone
+
+**`gui-parts`** `app/gui/parts.blood`, min 10: the same three areas with Blood `ui`, laid out like the Codex screenshot (sidebar, centred chat, composer with project and model), `#0d1117` dark palette. Under 700 px it becomes the phone layout described in Design, with touch targets of at least 44 px.
+
+**`gui-window`** `app/gui/main.blood`, min 3: native window.
+
+**`gui-web`** `app/gui/web.blood` plus `web/index.html` and `web/manifest.json`: the same UI as WebAssembly, served by the daemon at `/`; the token arrives in the link's `#` part and is then stored in the browser. Commits `feat(gui): add shared parts`, `add window`, `add web build`.
+
+**`phone-page`**, only if the `ui.web` spike failed: `web/index.html` and `web/manifest.json`, one plain HTML file with the same phone layout and API, no framework.
+
+**`phone-link`** `scripts/phone`: runs `tailscale serve --bg --https=8443 http://127.0.0.1:7410` and prints the link as text and QR. `--off` removes only port 8443. Commit `feat: add phone link`.
+
+### Wave 5: retire Firstmate
+
+| Firstmate | bring |
+|---|---|
+| Captain chat (one), backlog, crew spawn, steering, watcher | CTO chats (many), task queue, runner, `bring say`, daemon loop |
+| `local-only`, `direct-PR`, `yolo` | `mode`, `merge` per project |
+| Discord DMs and approvals | `discord-route` below |
+| Secondmates | Project leads |
+| **Not ported:** remote homes, Relay for X, Herdr/Zellij/cmux/Orca, `no-mistakes` mode, away modes | A `check` command can call `no-mistakes` |
+
+**`discord-route`** in linux-config: `dot_local/share/jarvis/bridge.ts` and `bridge.test.ts`. An owner DM starting with `bring:` (with the colon, so ordinary sentences don't trigger it) goes to one chat titled `Discord` with `bring say ID TEXT --wait`; `bring: new TEXT` starts another; `bring: approve TASK` runs the approval. The existing owner allowlist and privacy filter stay in front. The daemon reports ready and failed tasks through `jarvis post`. Done-check: `bun test bridge.test.ts` in that folder, then `jarvis test claude` and `jarvis test opencode`. Commit `feat(jarvis): route bring messages`.
+
+**`firstmate-retire`**, orchestrator only: write `docs/firstmate-inventory.md` listing the 16 recorded worktrees with branch, uncommitted files and unmerged commits. Kevin marks which become `bring` tasks. Point `fm-*` shortcuts and the global instructions at `bring`. **Delete no worktree, branch or repo.**
+
+## Running it
+
+- Orchestrator: Claude. Workers: 1214 eco through `scripts/card ID`. 10 at once, machine-wide. Take slots as the ranger-blood workers free them. Drop to 5 on a 429, repeated connection resets, or load above 12.
+- Shards: each card owns its files, so no two writers share one. The orchestrator reruns every done-check, reads each diff, and merges with `scripts/merge-card`.
+- One retry per card, then the orchestrator does it.
+- Undo: `systemctl --user disable --now bring`, `scripts/phone --off`. Firstmate stays usable until wave 5.
+
+## Verification
+
+| Check | Pass |
+|---|---|
+| `blood check && blood lint && blood test` | All pass |
+| `hyperfine 'bring status --json'` | Median 20 ms or less |
+| Release test drawing a 5,000-message chat | 2 ms or less per frame |
+| `ps` on the idle daemon for 5 minutes | Under 1% CPU, under 50 MB |
+| Real run in `fm-sandbox`: ask the CTO for a small change | Worker launches, check passes, `a` merges it |
+| `kill -9` the daemon mid-task, restart | Chat intact, task requeued, worktree kept |
+| Switch one chat from Claude to Codex to 1214 | Each answers a question about an earlier turn |
+| Record a decision in one chat, ask about it in another | Second chat knows the decision, and not the rest of the first chat |
+| Open 20 chats, archive 10, search | List order, counts and search are right on terminal and phone |
+| In the sandbox: `touch ~/x`, `git push`, `bring approve T` | All three refused |
+| Leave it overnight on two projects | No throttled lane used, nothing merged, inbox explains each result |
+| tmux at 160, 90 and 50 columns, then quit | Layout adapts; `stty -a` shows `icanon` and `echo` |
+| Pixel 9 on mobile data | Install to home screen, start a chat, move between three, approve a task |
+
+## Risks
+
+- **Blood is pre-alpha.** A compiler bug can block a card. The core is small and pure, so a port would keep the design and tests.
+- **Seven lanes, four output formats** that vendors change without notice. Fixtures catch it when re-recorded; unknown lines are skipped, not fatal.
+- **Invented work can be useless.** The three-waiting-tasks limit stops it piling up. Judge it after the first week.
+- **Messages to a busy agent wait for its turn to end.** Interrupting mid-turn needs each vendor's own protocol. Left out of this version.
+- **Not verified yet:** the exact JSON events of each CLI, harness logins inside `bwrap`, and phone typing. Bootstrap steps 4 and 5 settle all three.
+
+## Progress and evidence
+
+- [ ] Bootstrap and spikes
+- [ ] Wave 1: logic
+- [ ] Wave 2: daemon
+- [ ] Wave 3: terminal, then daily use
+- [ ] Wave 4: window and phone
+- [ ] Wave 5: Firstmate retired

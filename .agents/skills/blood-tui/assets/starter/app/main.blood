@@ -1,0 +1,62 @@
+/// Arguments, plain output and the terminal UI.
+namespace starter
+
+@derive(Copy, Eq)
+pub enum Msg { Up, Down }
+
+const USAGE: str = "usage: starter [PATH] [--json]\nkeys: j and k move, q quits"
+
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    let rows = v.height().to_u64()
+    let top = first_row(s.at, rows)
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        if s.items.is_empty() { v.text("Nothing here") }
+        for i in top..std.num.min(s.items.len(), top + rows) {
+            v.text_untrusted(s.items[i].name, .{ bold: i == s.at, reverse: i == s.at })
+        }
+    }
+}
+
+fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('j', 0), ev) { s.move_by(1); return .Redraw }
+    if tui.matches_chord(tui.chord('k', 0), ev) { s.move_by(-1); return .Redraw }
+    .None
+}
+
+/// Prints `text` and returns the exit status.
+fn print(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = parse_args(std.os.args())
+        match args.mode {
+            .Help => return print("$USAGE\n"),
+            .Bad { arg } => { std.sys.Stdio.eprintln("starter: unknown option $arg\n$USAGE"); return 2 },
+            .Tui | .Json => (),
+        }
+        let items = try { load(args.path)? } catch { e => { std.sys.Stdio.eprintln("starter: $e"); return 1 } }
+        if args.mode is .Json { return print("${std.json.encode(items)}\n") }
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+            let text = ""
+            for i in items { text.push("${i.name}\n") }
+            return print(text)
+        }
+        let config = tui.RunConfig { title: "starter" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        let state = State { items: move items }
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => { s.move_by(if msg is .Down { 1 } else { -1 }); .Redraw } },
+            { mut s, ev, _ => on_key(mut s, ev) },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}

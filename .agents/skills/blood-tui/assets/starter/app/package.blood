@@ -1,0 +1,12 @@
+/// `starter`: lists a folder, in a terminal UI or as text or JSON.
+Package {
+    name: "starter"
+    version: "0.1.0"
+    entry: "starter.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

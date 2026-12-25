@@ -1,0 +1,36 @@
+namespace starter
+
+fn three() -> State { State { items: [Item { name: "a" }, Item { name: "b" }, Item { name: "c" }] } }
+
+test "options are read, and unknown ones are refused" {
+    assert parse_args(["--json", "/tmp"]) == Args { mode: .Json, path: "/tmp" }
+    assert parse_args(["--nope"]).mode == .Bad { arg: "--nope" }
+}
+
+test "moving stops at both ends" {
+    let s = three()
+    s.move_by(-1); assert s.at == 0
+    s.move_by(9); assert s.at == 2
+    let empty = State { items: [] }
+    empty.move_by(1); assert empty.at == 0
+}
+
+test "the selected row stays on screen" {
+    assert first_row(2, 5) == 0
+    assert first_row(5, 5) == 1
+}
+
+test "files are listed by name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/b", "")?
+        std.sys.write_text("/d/a", "")?
+        assert load("/d")? == [Item { name: "a" }, Item { name: "b" }]
+    }
+}
+
+test "the screen shows only rows that fit" {
+    let app = tui.TestApp.new<Msg>(20, 2)
+    app.draw { mut v => draw(three(), mut v) }
+    assert app.contains("a") && app.contains("b") && !app.contains("c")
+}

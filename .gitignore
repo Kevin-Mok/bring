@@ -1,0 +1,8 @@
+.ref
+.worktrees
+.blood/
+/bring
+/bring-gui
+*.log
+/pkg/
+/pkg.new/

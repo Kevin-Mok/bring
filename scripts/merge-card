@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Checks one finished card and merges it into main: rebase, scope, done-check, fast-forward, full tests.
+set -euo pipefail
+usage() { echo 'usage: scripts/merge-card [--check-only] CARD FILE.blood MIN_TESTS [EXTRA_FILE...]
+  EXTRA_FILE  another path the card may change (its _tests.blood is allowed too)
+  --check-only  stop before merging
+exit 0 merged (or checked), 1 refused, 2 bad usage'; }
+only=0
+case "${1:-}" in -h|--help) usage; exit 0 ;; --check-only) only=1; shift ;; esac
+[ $# -ge 3 ] || { usage >&2; exit 2; }
+card=$1 file=$2 min=$3; shift 3
+start=$PWD
+root=$(cd "$(dirname "$0")/.." && pwd); cd "$root"
+tree=$root/.worktrees/bring-$card branch=bring-$card
+no() { echo "REFUSED $card: $1" >&2; exit 1; }
+[ -d "$tree" ] || no "no worktree $tree"
+[ "$(git branch --show-current)" = main ] || no "run this from the main checkout, on main"
+[ -z "$(git -C "$tree" status --porcelain)" ] || no "uncommitted changes in $tree"
+[ "$(git rev-list --count "main..$branch")" -gt 0 ] || no "no commits"
+git -C "$tree" rebase -q main || { git -C "$tree" rebase --abort; no "rebase conflict"; }
+allowed=$(for f in "$file" "$@"; do printf '%s\n%s\n' "$f" "${f%.blood}_tests.blood"; done)
+bad=$(git diff --name-only "main...$branch" | grep -vxF "$allowed" || true)
+[ -z "$bad" ] || no "files outside the card: $bad"
+"$tree/scripts/check" "$file" "$min" || no "done-check failed"
+[ $only -eq 0 ] || { echo "OK $card (not merged)"; exit 0; }
+git merge -q --ff-only "$branch"
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC="$root/scripts/cc"
+scripts/vendor && blood check core app/bring app/gui && blood test core app/bring app/gui 2>&1 | tail -5 || no "MERGED, but the full tests fail on main"
+# Never delete the folder the caller stands in.
+case "$start/" in "$tree"/*) echo "kept $tree: you are in it" ;; *) git worktree remove "$tree" && git branch -qd "$branch" ;; esac
+echo "MERGED $card $(git log -1 --format='%h %s')"
