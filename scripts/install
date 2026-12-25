@@ -44,7 +44,8 @@ unit=$unitdir/bring.service
 template=$repo/scripts/bring.service
 state_dir=$home/.local/state/bring
 config_dir=$home/.config/bring
-blood=${BRING_BLOOD:-blood}
+blood=${BRING_BLOOD:-$home/.blood/bin/blood}
+export BLOOD_CC=${BLOOD_CC:-$repo/scripts/cc}
 systemctl=${BRING_SYSTEMCTL:-systemctl}
 
 # Agents run outside the service manager's default PATH, so build one from
@@ -118,7 +119,7 @@ service_install() {
   new_bin=$bindir/.bring.new.$$
   rm -f "$new_bin"
   echo "building the release binary with $blood..."
-  (cd "$repo" && "$blood" build app/bring --release -o "$new_bin") || {
+  (cd "$repo" && { [ -n "${BRING_BLOOD:-}" ] || scripts/vendor; } && "$blood" build app/bring --release -o "$new_bin") || {
     rm -f "$new_bin"
     die "blood build failed"
   }

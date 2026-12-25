@@ -1,6 +1,5 @@
 [Unit]
 Description=bring: one place to run every coding agent
-After=network-online.target
 
 [Service]
 Type=simple
