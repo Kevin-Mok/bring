@@ -70,7 +70,7 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
 - [x] **phone-serve**. Contract in bring.md, wave 4. The daemon has only `/v1/*` routes,
   so nothing serves `web/` yet. Require `scripts/check app/bring/api.blood 15` with no
   fewer tests than before the card, and `scripts/check app/bring/pages.blood 3`.
-- [ ] **status**. Found by the integrated-gate live proof, not by unit tests.
+- [x] **status**. Found by the integrated-gate live proof, not by unit tests.
   `scripts/prove` status row already fails on main at `8bb6a7c`: `bring status
   --json` exits 3 because `app/bring/main.blood` provides `http.Client.Host`,
   whose `http.Client.Live` uses fail-closed `ClientReactorConfig.default()`
@@ -254,3 +254,23 @@ from the wrong directory. All execution checks above await fresh results.
   Claude task), and a kept-home rerun stayed `Queued` because 1-minute load was
   12.50, above the 12 launch limit. Diagnosis continues at lower load before
   its card is written.
+- status, 2026-12-25, fresh worker session. Baseline in the new checkout at
+  `57bfe5c`: `scripts/check app/bring/main.blood 7` PASS 7; a release build
+  reproduced `FAIL status 0 (run 1 exited 3)`, and a manual daemon answered
+  curl 200 on `/v1/state` while `bring status` still said it was not running.
+  `3ddd28c` replaces the root `http.Client.Host` bundle with `std.sys.Host`,
+  `std.tasks.PoolTasks`, `http.DnsLookup` and
+  `http.Client.Reactor(main_client_config(base))`; the config turns on
+  cleartext and private addresses only when `base` is exactly
+  `http://127.0.0.1:<port>` that round-trips through `main_base`, and every
+  other base keeps `ClientReactorConfig.default()`. Orchestrator review: two
+  card files only, three new tests (7 to 10) and none removed or loosened; the
+  refused list covers private and public cleartext, https, `localhost`, port 0,
+  a leading zero, a trailing slash, a query and `74190`. Rerun: check exit 0,
+  `PASS app/bring/main.blood 10 tests`; release build 0; proof
+  `PASS status 1.57ms median of 30, max 1.97ms`; broad
+  `blood test core app/bring app/gui` 399 passed 0 failed (396 before). Merge
+  and fast-forward, then on main: build 0 and `PASS status 2.42ms median of 30,
+  max 10.05ms`. `kill-restart` still fails at 1-minute load 5.57, proving it is
+  not load; its card is next. An `--idle-seconds 1` shortcut read 1.0% CPU,
+  which is rounding noise; the gate measures the row at 60 s.
