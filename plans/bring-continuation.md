@@ -60,10 +60,11 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   drafts after failed sends. Any fixes use `fix(web): finish phone chat controls`.
   Done: `4adde6b`, 27 tests (23 before) and 0 fail, 412 px overflow 0 from 48,
   drawer edge 44 px from 10, a second tap sends exactly one approve.
-- [ ] **gui-parts** at `2a3711f`. Continue the modified `app/gui/parts.blood`
+- [x] **gui-parts** at `2a3711f`. Continue the modified `app/gui/parts.blood`
   and untracked `parts_tests.blood` there. Verify the 412 and 1200 px layouts,
   keyboard focus, approval sheet and long history. Require
   `scripts/check app/gui/parts.blood 12`. Commit as `feat(gui): add shared parts`.
+  Done: `7f9f8f1`, PASS 20 of 12, lint 0 warnings, 18 tests became 20.
 - [ ] **live-proof** at `2a3711f`. Recover untracked `scripts/prove` and
   `scripts/prove_test.sh`. Require `scripts/prove_test.sh` with at least 14 checks
   covering both outcomes. Ensure cleanup stops only processes started by the
@@ -143,3 +144,17 @@ from the wrong directory. All execution checks above await fresh results.
   assertion, 23 became 27, and the worker's Chrome numbers at 412 px, 1200 px,
   412 x 430 and 320 px never overflow. Merge, then `node --test` 27 pass on
   main. Physical Pixel 9 over mobile data stays open for the daily-use check.
+- gui-parts, 2026-12-24, same worker session. Baseline in that checkout: it
+  compiled, `parts_tests.blood` was 17 passed and 1 failed, and the check
+  stopped at the lint gate. The failing sheet assert had no real cause in the
+  test: a stack hands its `.Fill` children no size, so the modal row, the sheet
+  and the `.Fill` Approve button measured 0 wide and the engine refused a
+  zero-width route. `7f9f8f1` sizes the shade and centring row to `v.vp()`,
+  giving Approve 528 x 48, adds `focus_for` styles so keyboard focus draws
+  its own ring rather than an ink change alone, lets the phone brain lanes
+  share one `Fill` row after the sixth ran past 412 px, and clears every
+  `needless_clone` advice. Orchestrator review: 20 tests, and the ready-sheet
+  test now also asserts exactly one delivered Approve; the long-history test
+  still caps drawn nodes under 400. On main after the merge: `PASS
+  app/gui/parts.blood 20 tests`, `blood test core app/bring app/gui` 389
+  passed and 0 failed.
