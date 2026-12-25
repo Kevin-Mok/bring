@@ -22,39 +22,36 @@ priv fn launch_bind_to(mut cmd: std.sys.Command, flag: str, src: str, dst: str) 
     std.sys.arg(mut cmd, dst)
 }
 
-/// A directory this lane's harness must write: its login, sessions and cache.
-priv fn launch_writable(b: Brain, home: str) -> Vec<str> {
-    let dirs: Vec<str> = Vec.new<str>()
-    dirs.push(std.path.join(home, ".cache"))
-    if b.lane is Lane.Claude {
-        dirs.push(std.path.join(home, ".claude"))
-        dirs.push(std.path.join(home, ".claude.json"))
-    } else if b.lane is Lane.Codex {
-        dirs.push(std.path.join(home, ".codex"))
-    } else if b.lane is Lane.Agy {
-        dirs.push(std.path.join(home, ".gemini"))
-    } else {
-        dirs.push(std.path.join(home, ".local/share/opencode"))
-        dirs.push(std.path.join(home, ".local/state/opencode"))
+/// Mounts the agents' own folders over the owner's, and adds the one login this lane needs.
+/// `prepare` in `core/home.blood` fills them.
+priv fn launch_state(mut cmd: std.sys.Command, b: Brain, home: str) {
+    let root: str = agent_home(home)
+    launch_two(mut cmd, "--tmpfs", root)
+    launch_bind_to(mut cmd, "--bind", std.path.join(root, "cache"), std.path.join(home, ".cache"))
+    let claude: str = std.path.join(home, ".claude")
+    let codex: str = std.path.join(home, ".codex")
+    let share: str = std.path.join(home, ".local/share/opencode")
+    let state: str = std.path.join(home, ".local/state/opencode")
+    let config: str = std.path.join(home, ".config/opencode")
+    // Every harness's folder is covered, not only this lane's: they hold logins, and the address
+    // and password of the owner's running OpenCode server.
+    for dir in [claude.clone(), codex.clone(), share.clone(), state.clone(), config.clone()] {
+        launch_two(mut cmd, "--tmpfs", dir)
     }
-    dirs
-}
-
-/// The harness's own settings, hooks, plugins and skills. Bound back read-only after the
-/// writable state so an agent cannot change what runs outside the sandbox next time.
-priv fn launch_settings(b: Brain, home: str) -> Vec<str> {
-    let files: Vec<str> = Vec.new<str>()
+    launch_bind_to(mut cmd, "--ro-bind", "/dev/null", std.path.join(home, ".claude.json"))
     if b.lane is Lane.Claude {
-        files.push(std.path.join(home, ".claude/settings.json"))
-        files.push(std.path.join(home, ".claude/CLAUDE.md"))
-        files.push(std.path.join(home, ".claude/plugins"))
-        files.push(std.path.join(home, ".claude/skills"))
+        launch_bind_to(mut cmd, "--bind", std.path.join(root, "claude"), claude)
+        // Puts `.claude.json` inside the folder, where it can be written.
+        std.sys.arg(mut cmd, "--setenv")
+        launch_two(mut cmd, "CLAUDE_CONFIG_DIR", claude)
     } else if b.lane is Lane.Codex {
-        files.push(std.path.join(home, ".codex/config.toml"))
-        files.push(std.path.join(home, ".codex/hooks.json"))
-        files.push(std.path.join(home, ".codex/skills"))
+        launch_bind_to(mut cmd, "--bind", std.path.join(root, "codex"), codex)
+    } else if !(b.lane is Lane.Agy) {
+        launch_bind_to(mut cmd, "--bind", std.path.join(root, "share"), share)
+        launch_bind_to(mut cmd, "--bind", std.path.join(root, "state"), state)
+        launch_bind(mut cmd, "--ro-bind", std.path.join(share, "auth.json"))
+        launch_bind(mut cmd, "--ro-bind", std.path.join(config, "opencode.json"))
     }
-    files
 }
 
 /// The prompt as one argument. A leading dash would read as a flag, so a `--` goes before it.
@@ -153,14 +150,7 @@ pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home
     launch_two(mut cmd, "--tmpfs", std.path.join(home, ".local/state/bring/owner"))
     launch_two(mut cmd, "--unsetenv", "SSH_AUTH_SOCK")
 
-    let writable: Vec<str> = launch_writable(b, home)
-    for i in 0..writable.len() {
-        launch_bind(mut cmd, "--bind-try", writable[i])
-    }
-    let settings: Vec<str> = launch_settings(b, home)
-    for i in 0..settings.len() {
-        launch_bind(mut cmd, "--ro-bind-try", settings[i])
-    }
+    launch_state(mut cmd, b, home)
 
     // A worker owns its worktree and what a commit writes in the repo's `.git`; a chat owns nothing.
     if worker && !cwd.is_empty() {

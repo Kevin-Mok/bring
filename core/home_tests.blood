@@ -1,0 +1,32 @@
+/// Tests for `core/home.blood`: what an agent's copy of a login may hold.
+namespace bringcore
+
+test "a claude login copy keeps the access token only" {
+    let text = home_claude_login("{\"claudeAiOauth\":{\"accessToken\":\"aa\",\"refreshToken\":\"rr\",\"expiresAt\":9000000},\"other\":{\"token\":\"zz\"}}", 0i64)?
+    assert text.contains("\"aa\"")
+    assert !text.contains("rr")
+    assert !text.contains("zz")
+}
+
+test "a claude login that would run out mid-task is refused" {
+    let why = try { home_claude_login("{\"claudeAiOauth\":{\"accessToken\":\"aa\",\"refreshToken\":\"rr\",\"expiresAt\":2000000}}", 0i64)? } catch { Refused { why } => why, std.json.Bad { .. } => "bad" }
+    assert why.contains("expires")
+}
+
+test "a codex login copy has no refresh token" {
+    let text = home_codex_login("{\"tokens\":{\"access_token\":\"aa\",\"refresh_token\":\"rr\"}}")?
+    assert text.contains("\"aa\"")
+    assert !text.contains("rr")
+}
+
+test "prepare makes private folders and refuses a missing login" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-home")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        prepare(Brain { lane: .Od, model: "m" }, home, 0i64)?
+        assert std.sys.Fs.exists("$home/.local/state/bring/agents/share")?
+        let why = try { prepare(Brain { lane: .Codex, model: "m" }, home, 0i64)?; "" } catch { Refused { why } => why }
+        assert why.contains("login")
+    }
+}

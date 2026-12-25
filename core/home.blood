@@ -1,0 +1,71 @@
+/// Gives agents a private place for logins, sessions and caches.
+/// An agent that could write the owner's own `~/.claude` or `~/.cache` could leave a program
+/// there for the owner to run later, outside the sandbox.
+namespace bringcore
+
+/// A task may run this long, and a login copy cannot be renewed inside the sandbox.
+const HOME_LOGIN_LEFT_MS: i64 = 3_000_000i64
+
+/// Holds one folder per harness, mounted over the owner's folder of the same purpose.
+pub fn agent_home(home: str) -> str {
+    std.path.join(home, ".local/state/bring/agents")
+}
+
+/// Creates the folders and refreshes the copy of this lane's login. Call it before every launch.
+/// The copy has no refresh token: using one would log the owner out.
+pub fn prepare(b: Brain, home: str, now_ms: i64) needs { std.sys.Fs } fails { Refused } {
+    let root: str = agent_home(home)
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(home, ".local/state/bring"))?
+        home_private(root)?
+        // The sandbox covers this folder, so it has to exist.
+        home_private(std.path.join(home, ".local/state/bring/owner"))?
+        for name in ["cache", "claude", "codex", "share", "state"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, name))?
+        }
+        if b.lane is Lane.Claude {
+            let text: str = home_claude_login(std.sys.Fs.read_text(std.path.join(home, ".claude/.credentials.json"))?, now_ms)?
+            std.sys.Fs.write_atomic(std.path.join(root, "claude/.credentials.json"), std.bytes.of_str(text).view_of())?
+        } else if b.lane is Lane.Codex {
+            // shortcut: an expired Codex login shows up as a failed turn. Check it here if that gets confusing.
+            let text: str = home_codex_login(std.sys.Fs.read_text(std.path.join(home, ".codex/auth.json"))?)?
+            std.sys.Fs.write_atomic(std.path.join(root, "codex/auth.json"), std.bytes.of_str(text).view_of())?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Refused { why: "cannot prepare the agent's login" },
+        std.json.Bad { .. } => fail Refused { why: "cannot read the login file" },
+        Refused { why } => fail Refused { why },
+        std.Malformed { .. } => fail Refused { why: "cannot read the login file" },
+    }
+}
+
+/// Creates a folder only the owner can open. Another launch may create it at the same moment.
+priv fn home_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.create_dir_mode(path, 0o700u32)? } catch {
+        std.sys.IoError { .. } => std.sys.Fs.make_dir_all(path)?,
+    }
+}
+
+/// `text` with the string `token` blanked wherever it is a whole value.
+priv fn home_blank(text: str, token: str) -> str {
+    if token.is_empty() { return text.clone() }
+    std.text.replace(text, "\"$token\"", "\"\"")
+}
+
+/// Only the Claude login itself, without other services' logins that share the file.
+priv fn home_claude_login(text: str, now_ms: i64) -> str fails { std.json.Bad, Refused } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let login: std.json.Cursor = std.json.Cursor.new(src.view_of()).field("claudeAiOauth")?
+    if login.i64_or("expiresAt", 0i64)? - now_ms < HOME_LOGIN_LEFT_MS {
+        fail Refused { why: "the Claude login expires too soon" }
+    }
+    let token: str = login.field("refreshToken")?.as_str()?
+    let raw: str = std.json.Value.parse_bytes(login.raw()?)?.encode()
+    home_blank("{\"claudeAiOauth\":$raw}", token)
+}
+
+priv fn home_codex_login(text: str) -> str fails { std.json.Bad } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let token: str = std.json.Cursor.new(src.view_of()).field("tokens")?.field("refresh_token")?.as_str()?
+    home_blank(std.json.Value.parse(text)?.encode(), token)
+}

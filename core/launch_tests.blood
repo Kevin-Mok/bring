@@ -68,24 +68,32 @@ test "the docker and libvirt sockets are covered" {
     assert launch_pair_at(cmd, "--tmpfs", "/run/libvirt")
 }
 
-test "every lane can write its cache and its own state" {
-    let cache: str = "/home/u/.cache"
-    assert launch_pair_at(launch_turn(launch_codex(), true), "--bind-try", cache)
-    assert launch_pair_at(launch_turn(launch_od(), true), "--bind-try", cache)
+/// True when `flag src dst` appears in that order.
+priv fn launch_mount(cmd: std.sys.Command, flag: str, src: str, dst: str) -> bool {
+    for i in 2..cmd.args.len() {
+        if cmd.args[i - 2] == flag && cmd.args[i - 1] == src && cmd.args[i] == dst { return true }
+    }
+    false
+}
 
-    let claude: std.sys.Command = launch_turn(launch_claude(), true)
-    assert launch_pair_at(claude, "--bind-try", "/home/u/.claude")
-    assert launch_pair_at(claude, "--bind-try", "/home/u/.claude.json")
+test "every lane writes its own copy of the harness state" {
+    let own = "/home/u/.local/state/bring/agents"
+    let claude = launch_turn(launch_claude(), true)
+    assert launch_mount(claude, "--bind", "$own/cache", "/home/u/.cache")
+    assert launch_mount(claude, "--bind", "$own/claude", "/home/u/.claude")
+    assert launch_mount(claude, "--setenv", "CLAUDE_CONFIG_DIR", "/home/u/.claude")
+    assert launch_mount(launch_turn(launch_codex(), true), "--bind", "$own/codex", "/home/u/.codex")
+    let od = launch_turn(launch_od(), true)
+    assert launch_mount(od, "--bind", "$own/share", "/home/u/.local/share/opencode")
+    assert launch_mount(od, "--bind", "$own/state", "/home/u/.local/state/opencode")
+}
 
-    let codex: std.sys.Command = launch_turn(launch_codex(), true)
-    assert launch_pair_at(codex, "--bind-try", "/home/u/.codex")
-
-    let od: std.sys.Command = launch_turn(launch_od(), true)
-    assert launch_pair_at(od, "--bind-try", "/home/u/.local/share/opencode")
-    assert launch_pair_at(od, "--bind-try", "/home/u/.local/state/opencode")
-
-    let agy: std.sys.Command = launch_turn(launch_agy(), true)
-    assert launch_pair_at(agy, "--bind-try", "/home/u/.gemini")
+test "a lane sees no other lane's login" {
+    let od = launch_turn(launch_od(), true)
+    assert launch_pair_at(od, "--tmpfs", "/home/u/.claude")
+    assert launch_pair_at(od, "--tmpfs", "/home/u/.codex")
+    assert !launch_has(od, "/home/u/.local/state/bring/agents/claude")
+    assert !launch_has(launch_turn(launch_claude(), true), "/home/u/.local/share/opencode/auth.json")
 }
 
 test "claude runs headless with its model and a resume" {
@@ -175,43 +183,21 @@ test "a chat gets no writable project path and a worker does" {
     assert launch_pair_at(worker, "--ro-bind", "/home/u/coding/proj/.git")
 }
 
-test "settings are bound read-only after the writable state" {
-    let claude: std.sys.Command = launch_turn(launch_claude(), true)
-    let claude_settings: Option<u64> = launch_find(claude, "/home/u/.claude/settings.json")
-    let claude_state: Option<u64> = launch_find(claude, "/home/u/.claude")
-    assert claude_state.is_some() && claude_settings.is_some()
-    if claude_settings is .Some(s) {
-        if claude_state is .Some(st) { assert s > st }
-    }
-    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/settings.json")
-    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/CLAUDE.md")
-    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/plugins")
-    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/skills")
-
-    let codex: std.sys.Command = launch_turn(launch_codex(), true)
-    let codex_settings: Option<u64> = launch_find(codex, "/home/u/.codex/config.toml")
-    let codex_state: Option<u64> = launch_find(codex, "/home/u/.codex")
-    assert codex_state.is_some() && codex_settings.is_some()
-    if codex_settings is .Some(s) {
-        if codex_state is .Some(st) { assert s > st }
-    }
-    assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/config.toml")
-    assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/hooks.json")
-    assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/skills")
-}
-
 test "bwrap accepts the flags and keeps its promises" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         // Outside /tmp, because the sandbox hides /tmp.
         let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/var/tmp", "bring-launch")?
         defer std.r#test.TempDir.close_quiet(move d)
         let home: str = std.r#test.TempDir.path(d)
-        for dir in [".ssh", ".config/gh", ".local/state/bring/owner", ".claude", ".cache", "repo"] {
+        for dir in [".ssh", ".config/gh", ".local/state/bring/owner", ".claude", ".codex", ".cache", ".config/opencode", ".local/share/opencode", ".local/state/opencode", "repo"] {
             std.sys.Fs.make_dir_all("$home/$dir")?
         }
         std.sys.write_text("$home/.ssh/key", "secret")?
         std.sys.write_text("$home/.local/state/bring/owner/token", "secret")?
-        std.sys.write_text("$home/.claude/settings.json", "{}")?
+        std.sys.write_text("$home/.claude.json", "{}")?
+        std.sys.write_text("$home/.claude/.credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"aa\",\"refreshToken\":\"rr\",\"expiresAt\":9000000}}")?
+        std.sys.write_text("$home/.config/opencode/service.json", "secret")?
+        prepare(Brain { lane: .Claude, model: "m" }, home, 0i64)?
         let setup: Vec<str> = ["init -q -b main", "-c user.name=t -c user.email=t@t commit -q --allow-empty -m a"]
         for line in setup {
             let git = std.sys.command("git")
@@ -226,11 +212,14 @@ test "bwrap accepts the flags and keeps its promises" {
         for i in 0..at { args.push(cmd.args[i].clone()) }
         args.push("sh")
         args.push("-c")
-        args.push("cd \"$$0\"; try() { if sh -c \"$$2\" >/dev/null 2>&1; then echo \"$$1 yes\"; else echo \"$$1 no\"; fi; }; try tree 'echo x > trees/t1/f'; try commit 'cd trees/t1 && git add f && git -c user.name=t -c user.email=t@t commit -qm b'; try pointer 'echo x > trees/t1/.git'; try swap 'mv trees/t1/.git trees/t1/g'; try common 'echo x > repo/.git/worktrees/t1/commondir'; try entry 'mv repo/.git/worktrees/t1 repo/.git/worktrees/t2'; try extra 'echo x > repo/.git/commondir'; try own 'echo x > repo/.git/worktrees/t1/config.worktree'; try main 'git -C repo update-ref refs/heads/main bring/t1'; try home 'echo x > f'; try hook 'echo x > repo/.git/hooks/h'; try config 'echo x > repo/.git/config'; try settings 'echo x > .claude/settings.json'; try key 'cat .ssh/key'; try token 'cat .local/state/bring/owner/token'; try dns 'cat /etc/resolv.conf'; try docker 'test -S /run/docker.sock'; try others 'ls -d /proc/[1-9][0-9][0-9][0-9]'")
-        args.push(home)
+        args.push("cd \"$$0\"; try() { if sh -c \"$$2\" >/dev/null 2>&1; then echo \"$$1 yes\"; else echo \"$$1 no\"; fi; }; try tree 'echo x > trees/t1/f'; try commit 'cd trees/t1 && git add f && git -c user.name=t -c user.email=t@t commit -qm b'; try pointer 'echo x > trees/t1/.git'; try swap 'mv trees/t1/.git trees/t1/g'; try common 'echo x > repo/.git/worktrees/t1/commondir'; try entry 'mv repo/.git/worktrees/t1 repo/.git/worktrees/t2'; try extra 'echo x > repo/.git/commondir'; try own 'echo x > repo/.git/worktrees/t1/config.worktree'; try main 'git -C repo update-ref refs/heads/main bring/t1'; try home 'echo x > f'; try hook 'echo x > repo/.git/hooks/h'; try config 'echo x > repo/.git/config'; try state 'echo x > .claude/planted'; try login 'grep aa .claude/.credentials.json'; try refresh 'grep rr .claude/.credentials.json'; try cache 'echo x > .cache/planted'; try service 'cat .config/opencode/service.json'; try json 'echo x > .claude.json'; try key 'cat .ssh/key'; try token 'cat .local/state/bring/owner/token'; try dns 'cat /etc/resolv.conf'; try docker 'test -S /run/docker.sock'; try others 'ls -d /proc/[1-9][0-9][0-9][0-9]'")
+        args.push(home.clone())
         cmd.args = args
         let out = std.sys.Process.run_status(cmd)?
         assert out.stderr == ""
-        assert out.stdout == "tree yes\ncommit yes\npointer no\nswap no\ncommon no\nentry no\nextra no\nown no\nmain no\nhome no\nhook no\nconfig no\nsettings no\nkey no\ntoken no\ndns yes\ndocker no\nothers no\n"
+        assert out.stdout == "tree yes\ncommit yes\npointer no\nswap no\ncommon no\nentry no\nextra no\nown no\nmain no\nhome no\nhook no\nconfig no\nstate yes\nlogin yes\nrefresh no\ncache yes\nservice no\njson no\nkey no\ntoken no\ndns yes\ndocker no\nothers no\n"
+        // What it wrote landed in its own folder, not the owner's.
+        assert !(std.sys.Fs.exists("$home/.claude/planted")?)
+        assert !(std.sys.Fs.exists("$home/.cache/planted")?)
     }
 }

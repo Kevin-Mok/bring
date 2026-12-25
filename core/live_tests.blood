@@ -1,0 +1,41 @@
+/// Real agent turns through the real sandbox. They use quota, so they run only with BRING_LIVE=1.
+namespace bringcore
+
+priv fn live_turn(b: Brain, task: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.r#test.Asserts } fails { std.sys.IoError, std.sys.Nonzero, Refused, std.NotFound } {
+    if (std.sys.Env.var("BRING_LIVE") ?? "") != "1" { return }
+    let home: str = std.sys.Env.var("HOME") ?? "/nonexistent"
+    // Outside /tmp, because the sandbox hides /tmp.
+    let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/var/tmp", "bring-live")?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let base: str = std.r#test.TempDir.path(d)
+    std.sys.Fs.make_dir_all("$base/repo")?
+    let _ = tree_t_git("$base/repo", ["init", "-q", "-b", "main"])?
+    let _ = tree_t_git("$base/repo", ["commit", "-q", "--allow-empty", "-m", "base"])?
+    let tree: str = add("$base/repo", task, "$base/trees")?
+    prepare(b, home, std.time.wall_ns() / 1_000_000i64)?
+    let ask = "Create the file hello.txt containing the word ready, then run: git add hello.txt && git -c user.name=t -c user.email=t@t commit -m ready"
+    let cmd = command(b, ask, "", tree.clone(), "$base/repo/.git", home, true)
+    let out = std.sys.Process.run_status(cmd)?
+    if !(std.sys.Fs.exists("$tree/hello.txt")?) { std.r#test.fail_msg("${out.stdout}\n${out.stderr}") }
+    assert std.sys.Fs.exists("$tree/hello.txt")?
+    assert diff_stat(tree)?.contains("hello.txt")
+    assert tree_t_git("$base/repo", ["log", "--format=%s", "bring/$task"])?.stdout.starts_with("ready")
+}
+
+test "live claude edits and commits in its worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        live_turn(Brain { lane: .Claude, model: "sonnet", effort: "low" }, "live-claude")?
+    }
+}
+
+test "live codex edits and commits in its worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        live_turn(Brain { lane: .Codex, model: "gpt-6.3-astra" }, "live-codex")?
+    }
+}
+
+test "live eco edits and commits in its worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        live_turn(Brain { lane: .Od, model: "opendesign/deepseek-v4.1-flash-eco" }, "live-eco")?
+    }
+}
