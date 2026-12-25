@@ -45,7 +45,7 @@ test "chat_prompt puts rules, brief, lanes and messages in order" {
     ]
     let s = turns_state([turns_chat("c1", "", move turns)])
     let lanes: Vec<bringcore.LaneQuota> = [turns_quota(.Od, .Surplus), turns_quota(.Codex, .UseNow)]
-    let out = chat_prompt(s, lanes, "c1", "RULES-TEXT")
+    let out = chat_prompt(s, lanes, "c1", "RULES-TEXT", 0u64)
     assert out.starts_with("RULES-TEXT")
     assert turns_at(out, "RULES-TEXT") < turns_at(out, "bring brief")
     assert turns_at(out, "bring brief") < turns_at(out, "od surplus")
@@ -60,7 +60,7 @@ test "without a session only the last twenty turns are sent" {
         turns.push(turns_event(i + 1u64, .UserSaid, "m[$i]"))
     }
     let s = turns_state([turns_chat("c1", "", move turns)])
-    let out = chat_prompt(s, [], "c1", "R")
+    let out = chat_prompt(s, [], "c1", "R", 0u64)
     assert !out.contains("Kevin: m[9]\n")
     assert out.contains("Kevin: m[10]\n")
     assert out.contains("Kevin: m[29]\n")
@@ -76,7 +76,7 @@ test "a session sends only messages after the last agent turn" {
         turns_event(5u64, .UserSaid, "follow-up"),
     ]
     let s = turns_state([turns_chat("c1", "sess-1", move turns)])
-    let out = chat_prompt(s, [], "c1", "R")
+    let out = chat_prompt(s, [], "c1", "R", 0u64)
     assert out.contains("Kevin: new-question")
     assert out.contains("Kevin: follow-up")
     assert !out.contains("old-question")
@@ -88,7 +88,7 @@ test "another chat's text never appears in a prompt" {
     let two: Vec<bringcore.Event> = [turns_event(2u64, .UserSaid, "chat-two-secret")]
     let chats: Vec<bringcore.Chat> = [turns_chat("c1", "", move one), turns_chat("c2", "", move two)]
     let s = turns_state(move chats)
-    let out = chat_prompt(s, [], "c1", "R")
+    let out = chat_prompt(s, [], "c1", "R", 0u64)
     assert out.contains("chat-one-words")
     assert !out.contains("chat-two-secret")
 }
@@ -103,7 +103,7 @@ test "the oldest messages are dropped to fit 24,000 bytes" {
         turns_event(3u64, .UserSaid, new),
     ]
     let s = turns_state([turns_chat("c1", "", move turns)])
-    let out = chat_prompt(s, [], "c1", "")
+    let out = chat_prompt(s, [], "c1", "", 0u64)
     assert !out.contains("OLDEST-MARK")
     assert out.contains("MIDDLE-MARK")
     assert out.contains("NEWEST-MARK")
@@ -113,7 +113,7 @@ test "a single oversized message is cut and keeps the newest part" {
     let huge = "START-MARK${std.text.repeat("y", 24_000u64)}TAIL-MARK"
     let turns: Vec<bringcore.Event> = [turns_event(1u64, .UserSaid, huge)]
     let s = turns_state([turns_chat("c1", "", move turns)])
-    let out = chat_prompt(s, [], "c1", "")
+    let out = chat_prompt(s, [], "c1", "", 0u64)
     assert out.contains("START-MARK")
     assert !out.contains("TAIL-MARK")
 }
@@ -122,7 +122,7 @@ test "a multi-byte character at the 24,000 byte cut is not split" {
     let huge = "${std.text.repeat("😀", 6_001u64)}TAIL-MARK"
     let turns: Vec<bringcore.Event> = [turns_event(1u64, .UserSaid, huge)]
     let s = turns_state([turns_chat("c1", "", move turns)])
-    let out = chat_prompt(s, [], "c1", "")
+    let out = chat_prompt(s, [], "c1", "", 0u64)
     assert !out.contains("TAIL-MARK")
     assert out.ends_with("😀")
 }
@@ -220,4 +220,16 @@ test "an ended rest, or one for another lane, changes nothing" {
     let out = with_rests(q, rests, 150i64)
     assert out[0].status == .Surplus
     assert out[1].status == .UseNow
+}
+
+test "a message sent while the agent worked reaches the next turn" {
+    let turns: Vec<bringcore.Event> = [
+        turns_event(1u64, .UserSaid, "first"),
+        turns_event(2u64, .UserSaid, "sent-mid-turn"),
+        turns_event(3u64, .AgentText, "answer to first"),
+    ]
+    let s = turns_state([turns_chat("c1", "sess-1", move turns)])
+    let out = chat_prompt(s, [], "c1", "R", 1u64)
+    assert out.contains("Kevin: sent-mid-turn")
+    assert !out.contains("Kevin: first")
 }

@@ -2,8 +2,9 @@
 /// The card `turn-text` in plans/bring.md holds the full contract.
 namespace bring
 
-/// The whole prompt for one turn of a chat.
-pub fn chat_prompt(s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, chat: str, rules: str) -> str {
+/// The whole prompt for one turn of a chat. `since` is the event number of the last message the
+/// session has already been given, or 0 when that is not known.
+pub fn chat_prompt(s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, chat: str, rules: str, since: u64) -> str {
     let parts: Vec<str> = []
     if !rules.is_empty() { parts.push(rules.clone()) }
     parts.push(bringcore.brief(s, chat))
@@ -12,7 +13,7 @@ pub fn chat_prompt(s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, chat: st
         lane_lines.push("${turns_lane_name(q.lane)} ${turns_status_name(q.status)}\n")
     }
     if !lane_lines.is_empty() { parts.push(lane_lines) }
-    let messages = turns_chat_messages(s, chat)
+    let messages = turns_chat_messages(s, chat, since)
     if !messages.is_empty() { parts.push(messages) }
     std.text.join(parts, "\n\n")
 }
@@ -73,30 +74,31 @@ priv fn turns_chat_index(s: bringcore.State, chat: str) -> Option<u64> {
     .None
 }
 
-/// A resumed session only needs what Kevin said since the agent last spoke.
-priv fn turns_chat_messages(s: bringcore.State, chat: str) -> str {
+/// A resumed session only needs what Kevin said that it has not been given. A message sent while
+/// the agent was working comes before the agent's reply, so only `since` can tell.
+priv fn turns_chat_messages(s: bringcore.State, chat: str, since: u64) -> str {
     let .Some(i) = turns_chat_index(s, chat) else { return "" }
     if s.chats[i].session.is_empty() {
         return turns_last_twenty(s, i)
     }
     let start = 0u64
     let len = s.chats[i].turns.len()
-    for j in 0..len {
-        let kind = s.chats[i].turns[j].kind
-        if kind == .AgentText || kind == .AgentTool { start = j + 1u64 }
-    }
-    let out = ""
-    for j in start..len {
-        if s.chats[i].turns[j].kind == .UserSaid {
-            out.push("Kevin: ${s.chats[i].turns[j].text}\n")
+    if since == 0u64 {
+        for j in 0..len {
+            let kind = s.chats[i].turns[j].kind
+            if kind == .AgentText || kind == .AgentTool { start = j + 1u64 }
         }
     }
-    out
+    let lines: Vec<str> = []
+    for j in start..len {
+        if s.chats[i].turns[j].kind == .UserSaid && s.chats[i].turns[j].seq > since {
+            lines.push("Kevin: ${s.chats[i].turns[j].text}\n")
+        }
+    }
+    turns_fit(lines)
 }
 
-/// A new session starts from the last twenty user and agent lines. The oldest
-/// whole lines go first; a single line larger than the budget is cut at a char
-/// boundary, so the newest is shortened but never dropped.
+/// A new session starts from the last twenty user and agent lines.
 priv fn turns_last_twenty(s: bringcore.State, i: u64) -> str {
     let picks: Vec<u64> = []
     let len = s.chats[i].turns.len()
@@ -106,19 +108,25 @@ priv fn turns_last_twenty(s: bringcore.State, i: u64) -> str {
     }
     let from = if picks.len() > 20u64 { picks.len() - 20u64 } else { 0u64 }
     let lines: Vec<str> = []
-    let total = 0u64
     for k in from..picks.len() {
         let j = picks[k]
         let who = if s.chats[i].turns[j].kind == .UserSaid { "Kevin" } else { "CTO" }
-        let line = "$who: ${s.chats[i].turns[j].text}\n"
-        total += line.len()
-        lines.push(line)
+        lines.push("$who: ${s.chats[i].turns[j].text}\n")
     }
+    turns_fit(lines)
+}
+
+/// Joins lines into at most 24,000 bytes, because a prompt is one argument and Linux limits
+/// those. The oldest whole lines go first; a single longer line is cut, never dropped.
+priv fn turns_fit(all: Vec<str>) -> str {
+    let lines: Vec<str> = all.clone()
+    let total = 0u64
+    for line in lines { total += line.len() }
     while total > 24000u64 && lines.len() > 1u64 {
         total -= lines[0].len()
         lines = lines.slice(1u64, lines.len())
     }
-    if total > 24000u64 {
+    if total > 24000u64 && !lines.is_empty() {
         let cut = std.text.floor_char_boundary(lines[0], 24000u64)
         return lines[0][0..cut].clone()
     }
