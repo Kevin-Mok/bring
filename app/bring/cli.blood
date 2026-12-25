@@ -1,13 +1,1024 @@
 /// The commands.
 /// The card `commands` in plans/bring.md holds the full contract.
+///
+/// `run_command` takes the words after `bring` (`["status", "--json"]`) and returns
+/// `(exit code, standard output, standard error)`: `0` done, `1` failed, `2` bad usage, `3`
+/// daemon not running. Every daemon call goes through `call_daemon`, the same seam the terminal
+/// app uses, so one base URL and one token serve both. The shared verbs take the agent token;
+/// `chat archive`, `brain`, `approve` and `pause` need the owner token, so the terminal app
+/// chooses which token to pass.
+///
+/// Plain output is one line per record, and `--json` echoes the daemon's body unchanged.
 namespace bring
 
 /// `Down` means nothing is listening. `Said` holds the daemon's answer to a refused call.
 @derive(Eq, Show)
 pub enum CallError { Down, Said { status: u16, why: str } }
 
-/// Calls the daemon and returns the JSON reply. A body makes it a POST. The terminal UI uses this too.
-pub fn call_daemon(base: str, token: str, path: str, body: Option<str>) -> str needs { http.Client } fails { CallError } { "" }
+/// How long `say --wait` waits, and how often it asks. The cap matches the 45 minutes a task may run.
+priv const CLI_WAIT_NS: u64 = 2_700_000_000_000u64
+priv const CLI_WAIT_NAP_MS: i64 = 300i64
+priv const CLI_WAIT_POLLS: u64 = 9000u64
 
-/// Runs one command. Returns the exit code, standard output and standard error.
-pub fn run_command(args: Vec<str>, base: str, token: str, color: bool) -> (u8, str, str) needs { http.Client, std.sys.Clock } { (1, "", "") }
+/// The width of a title in a one-line list.
+priv const CLI_TITLE_WIDTH: u64 = 60u64
+
+/// What `POST /v1/chat` takes.
+@derive(std.Json)
+priv struct CliNewChat { project: str, text: str }
+
+/// What `POST /v1/title` takes.
+@derive(std.Json)
+priv struct CliTitle { chat: str, title: str }
+
+/// What `POST /v1/archive` takes.
+@derive(std.Json)
+priv struct CliArchive { chat: str, on: bool }
+
+/// What `POST /v1/note` takes.
+@derive(std.Json)
+priv struct CliNote { text: str }
+
+/// What `POST /v1/say` takes.
+@derive(std.Json)
+priv struct CliSay { chat: str, text: str }
+
+/// What `POST /v1/task` takes.
+@derive(std.Json)
+priv struct CliTask { chat: str, project: str, title: str, brief: str, check: str }
+
+/// What `POST /v1/stop` and `POST /v1/approve` take.
+@derive(std.Json)
+priv struct CliTaskRef { task: str }
+
+/// What `POST /v1/brain` takes.
+@derive(std.Json)
+priv struct CliBrain { chat: str, lane: bringcore.Lane }
+
+/// What `POST /v1/pause` takes.
+@derive(Copy, std.Json)
+priv struct CliPause { on: bool }
+
+/// What `POST /v1/project` takes.
+@derive(std.Json)
+priv struct CliProject {
+    name: str
+    path: str
+    mode: bringcore.Mode
+    merge: bringcore.Merge
+    autopilot: bool
+}
+
+/// What `POST /v1/project/remove` takes.
+@derive(std.Json)
+priv struct CliProjectName { name: str }
+
+/// `{"id":"..."}` is every accepted answer.
+@derive(std.Json)
+priv struct CliId { id: str }
+
+/// A refused call answers `{"error":"..."}`.
+@derive(std.Json)
+priv struct CliErrorBody { error: str }
+
+pub fn call_daemon(base: str, token: str, path: str, body: Option<str>) -> str needs { http.Client } fails { CallError } {
+    let attempt: Result<http.ClientResponse, CallError> = cli_send(base, token, path, body)
+    let res: http.ClientResponse = match attempt {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let text: str = std.bytes.to_str(res.body.view_of()) ?? ""
+    if res.status >= 200u16 && res.status < 300u16 {
+        return text
+    }
+    fail CallError.Said { status: res.status, why: cli_error_why(res.status, text) }
+}
+
+/// Sends one request. A body makes it a POST. Any transport failure is `Down`.
+priv fn cli_send(base: str, token: str, path: str, body: Option<str>) -> Result<http.ClientResponse, CallError> needs { http.Client } {
+    let url: str = cli_url(base, path)
+    let bearer: Option<str> = if token.len() > 0u64 { .Some(token.clone()) } else { .None }
+    let opts: http.RequestOptions = http.RequestOptions { bearer: bearer }
+    let attempt: Result<http.ClientResponse, http.ClientError> = try {
+        match body {
+            .Some(text) => http.Client.post(url, http.ClientBody.Json { data: text.clone() }, opts)?,
+            .None => http.Client.get(url, opts)?,
+        }
+    }
+    match attempt {
+        .Ok(r) => .Ok(r),
+        .Err(_) => .Err(CallError.Down),
+    }
+}
+
+/// `base` without its trailing slash, then `path` starting with one.
+priv fn cli_url(base: str, path: str) -> str {
+    let trimmed: str = std.text.trim_end(base)
+    let root: str = if std.text.ends_with(trimmed, "/") {
+        trimmed[0u64..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed
+    }
+    if std.text.starts_with(path, "/") {
+        return "${root}${path}"
+    }
+    "${root}/${path}"
+}
+
+/// Why the daemon refused `status`, from its `{"error":...}` body when it has one.
+priv fn cli_error_why(status: u16, body: str) -> str {
+    let parsed: Result<CliErrorBody, std.json.Bad> = try {
+        std.json.decode<CliErrorBody>(body)?
+    }
+    let msg: str = match parsed {
+        .Ok(e) => e.error,
+        .Err(_) => "",
+    }
+    if msg.len() > 0u64 { return msg }
+    match status {
+        400u16 => "the request could not be read",
+        401u16 => "the token was refused",
+        403u16 => "the owner token is needed",
+        404u16 => "not found",
+        405u16 => "that call is not allowed",
+        413u16 => "the body is too large",
+        422u16 => "the request was refused",
+        _ => "the daemon answered $status",
+    }
+}
+
+/// The new ID in `{"id":"..."}`, or empty when the body is not that shape.
+priv fn cli_reply_id(body: str) -> str {
+    let parsed: Result<CliId, std.json.Bad> = try {
+        std.json.decode<CliId>(body)?
+    }
+    match parsed {
+        .Ok(got) => got.id,
+        .Err(_) => "",
+    }
+}
+
+/// Exit 3: nothing is listening.
+priv fn cli_down() -> (u8, str, str) {
+    (3u8, "", "bring: the daemon is not running. Start it with: bring serve\n")
+}
+
+/// Exit 1: the daemon refused the call.
+priv fn cli_said(status: u16, why: str) -> (u8, str, str) {
+    (1u8, "", "bring: the daemon refused this ($status): $why\n")
+}
+
+/// Exit 2: the words do not name a usable command.
+priv fn cli_usage(why: str) -> (u8, str, str) {
+    let help = cli_help()
+    (2u8, "", "bring: $why\n\n$help")
+}
+
+/// Exit 1: the daemon's answer could not be read.
+priv fn cli_unreadable(what: str) -> (u8, str, str) {
+    (1u8, "", "bring: the daemon's $what is not JSON\n")
+}
+
+/// The help text every bad usage ends with.
+priv fn cli_help() -> str {
+    let out = std.text.with_capacity(1024u64)
+    out.push("bring: one place to run every coding agent\n\n")
+    out.push("  bring                     the terminal UI\n")
+    out.push("  bring serve               run the daemon\n")
+    out.push("  bring status [--json]     state, lanes and counts\n")
+    out.push("  bring chat new [--project P] [TEXT]\n")
+    out.push("  bring chat list [--json]\n")
+    out.push("  bring chat title CHAT TITLE   owner\n")
+    out.push("  bring chat archive CHAT [--restore]   owner\n")
+    out.push("  bring say CHAT TEXT [--wait]\n")
+    out.push("  bring note TEXT\n")
+    out.push("  bring task add PROJECT --title T --brief B --check CMD [--chat ID]\n")
+    out.push("  bring task list [--json] | bring task show TASK | bring task stop TASK\n")
+    out.push("  bring approve TASK        owner\n")
+    out.push("  bring brain CHAT LANE     owner; one of od codex zai free claude agy go\n")
+    out.push("  bring pause | bring resume   owner\n")
+    out.push("  bring project add NAME PATH [--mode local|pr] [--merge ask|auto] [--autopilot true|false]\n")
+    out.push("  bring project list [--json] | bring project remove NAME\n\n")
+    out.push("Exit codes: 0 done, 1 failed, 2 bad usage, 3 daemon not running.\n")
+    out
+}
+
+/// Whether `args[from..]` holds the boolean flag `name`.
+priv fn cli_has(args: Vec<str>, from: u64, name: str) -> bool {
+    let i = from
+    while i < args.len() {
+        if args[i] == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// The value after `name`, or nothing when the flag is absent, has no value, or is followed by
+/// another flag.
+priv fn cli_flag(args: Vec<str>, from: u64, name: str) -> Option<str> {
+    let i = from
+    while i + 1u64 < args.len() {
+        if args[i] == name {
+            let v = args[i + 1u64]
+            if std.text.starts_with(v, "--") { return .None }
+            return .Some(v.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Whether `name` is one of `known`.
+priv fn cli_known(name: str, known: Vec<str>) -> bool {
+    for i in 0..known.len() {
+        if known[i] == name { return true }
+    }
+    false
+}
+
+/// The bare words in `args[from..]`. `valued` flags take the next word, `bools` flags take none.
+/// A word that is not a known flag, or a flag with no value, comes back as the reason to return.
+priv fn cli_bares(args: Vec<str>, from: u64, valued: Vec<str>, bools: Vec<str>) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < args.len() {
+        let w = args[i]
+        if std.text.starts_with(w, "--") {
+            if cli_known(w, valued) {
+                if i + 1u64 >= args.len() { return .Err("$w needs a value") }
+                i += 2u64
+                continue
+            }
+            if cli_known(w, bools) {
+                i += 1u64
+                continue
+            }
+            return .Err("\"$w\" is not a flag here")
+        }
+        out.push(w.clone())
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// The words in `words[from..]`, joined by single spaces.
+priv fn cli_join(words: Vec<str>, from: u64) -> str {
+    let out = std.text.with_capacity(64u64)
+    let i = from
+    while i < words.len() {
+        if i > from { out.push(" ") }
+        out.push(words[i])
+        i += 1u64
+    }
+    out
+}
+
+/// `s` padded with spaces to at least `w` bytes.
+priv fn cli_pad(s: str, w: u64) -> str {
+    let out = s.clone()
+    let i = s.len()
+    while i < w {
+        out.push(" ")
+        i += 1u64
+    }
+    out
+}
+
+/// The first `w` bytes of `s`, on a character boundary.
+priv fn cli_cut(s: str, w: u64) -> str {
+    if s.len() <= w { return s.clone() }
+    let at = std.text.floor_char_boundary(s, w)
+    s[0u64..at].clone()
+}
+
+/// One uppercase letter for the project, or `*` for all projects.
+priv fn cli_letter(project: str) -> str {
+    if project.len() == 0u64 { return "*" }
+    let b = project.byte(0u64)
+    let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    std.text.from_scalar(up.to_u32())
+}
+
+/// The lower-case name of a lane, as `bring brain` and the status table spell it.
+priv fn cli_lane_name(lane: bringcore.Lane) -> str {
+    match lane {
+        bringcore.Lane.Od => "od",
+        bringcore.Lane.Codex => "codex",
+        bringcore.Lane.Zai => "zai",
+        bringcore.Lane.Free => "free",
+        bringcore.Lane.Claude => "claude",
+        bringcore.Lane.Agy => "agy",
+        bringcore.Lane.Go => "go",
+    }
+}
+
+/// The lane a lower-case name asks for.
+priv fn cli_lane(name: str) -> Option<bringcore.Lane> {
+    if name == "od" { return .Some(.Od) }
+    if name == "codex" { return .Some(.Codex) }
+    if name == "zai" { return .Some(.Zai) }
+    if name == "free" { return .Some(.Free) }
+    if name == "claude" { return .Some(.Claude) }
+    if name == "agy" { return .Some(.Agy) }
+    if name == "go" { return .Some(.Go) }
+    .None
+}
+
+/// The lower-case name of a quota status.
+priv fn cli_status_name(status: bringcore.Status) -> str {
+    match status {
+        bringcore.Status.UseNow => "use-now",
+        bringcore.Status.Surplus => "surplus",
+        bringcore.Status.OnPace => "pace",
+        bringcore.Status.Throttle => "throttle",
+        bringcore.Status.Unknown => "unknown",
+    }
+}
+
+/// The lower-case name of a task state.
+priv fn cli_state_name(state: bringcore.TaskState) -> str {
+    match state {
+        bringcore.TaskState.Queued => "queued",
+        bringcore.TaskState.Running => "running",
+        bringcore.TaskState.Checking => "checking",
+        bringcore.TaskState.Ready => "ready",
+        bringcore.TaskState.Failed => "failed",
+        bringcore.TaskState.Stopped => "stopped",
+        bringcore.TaskState.Merged => "merged",
+    }
+}
+
+/// The lower-case name of a merge rule.
+priv fn cli_merge_name(merge: bringcore.Merge) -> str {
+    match merge {
+        bringcore.Merge.Ask => "ask",
+        bringcore.Merge.Auto => "auto",
+    }
+}
+
+/// The lower-case name of a delivery mode.
+priv fn cli_mode_name(mode: bringcore.Mode) -> str {
+    match mode {
+        bringcore.Mode.Local => "local",
+        bringcore.Mode.Pr => "pr",
+    }
+}
+
+/// Ink for a quota status, or nothing when output is plain.
+priv fn cli_ink(status: bringcore.Status, color: bool) -> str {
+    if !color { return "" }
+    match status {
+        bringcore.Status.UseNow => "\x1b[32m",
+        bringcore.Status.Throttle => "\x1b[31m",
+        bringcore.Status.Unknown => "\x1b[33m",
+        bringcore.Status.OnPace => "",
+        bringcore.Status.Surplus => "",
+    }
+}
+
+/// Ready, running, queued and failed task counts.
+priv fn cli_task_counts(s: bringcore.State) -> (u64, u64, u64, u64) {
+    let ready = 0u64
+    let running = 0u64
+    let queued = 0u64
+    let failed = 0u64
+    for i in 0..s.tasks.len() {
+        match s.tasks[i].state {
+            bringcore.TaskState.Ready => ready += 1u64,
+            bringcore.TaskState.Running => running += 1u64,
+            bringcore.TaskState.Checking => running += 1u64,
+            bringcore.TaskState.Queued => queued += 1u64,
+            bringcore.TaskState.Failed => failed += 1u64,
+            _ => (),
+        }
+    }
+    (ready, running, queued, failed)
+}
+
+/// The plain status: one line of counts, then one line per lane.
+priv fn cli_render_status(snap: Snapshot, color: bool) -> str {
+    let out = std.text.with_capacity(1024u64)
+    let seq = snap.state.seq
+    let paused = if snap.state.paused { "yes" } else { "no" }
+    let chats = snap.state.chats.len()
+    let tasks = snap.state.tasks.len()
+    let (ready, running, queued, failed) = cli_task_counts(snap.state)
+    out.push("seq $seq · paused $paused · chats $chats · tasks $tasks\n")
+    out.push("ready $ready · running $running · queued $queued · failed $failed\n")
+    if snap.lanes.len() == 0u64 {
+        out.push("no lanes\n")
+        return out
+    }
+    out.push("lane      status    5h     week   model\n")
+    for i in 0..snap.lanes.len() {
+        let q = snap.lanes[i]
+        let lane = cli_lane_name(q.lane)
+        let status = cli_status_name(q.status)
+        let five = q.five_hour_left
+        let week = q.week_left
+        out.push(cli_pad(lane, 10u64))
+        let ink = cli_ink(q.status, color)
+        out.push(ink)
+        out.push(cli_pad(status, 9u64))
+        if ink.len() > 0u64 { out.push("\x1b[0m") }
+        out.push(cli_pad("$five", 6u64))
+        out.push(cli_pad("$week", 7u64))
+        out.push(q.model)
+        out.push("\n")
+    }
+    out
+}
+
+/// Index order for chats: newest activity first, ties broken by ID.
+priv fn cli_chat_order(s: bringcore.State) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..s.chats.len() {
+        ids.push(i)
+    }
+    ids.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let ta = s.chats[a].last_ms
+        let tb = s.chats[b].last_ms
+        if ta > tb { return std.Ordering.Less }
+        if ta < tb { return std.Ordering.Greater }
+        std.text.cmp(s.chats[a].id, s.chats[b].id)
+    })
+    ids
+}
+
+/// The plain chat list: ID, project letter, title, then unread and archived marks.
+priv fn cli_render_chats(s: bringcore.State) -> str {
+    let out = std.text.with_capacity(512u64)
+    let ids = cli_chat_order(s)
+    for i in ids {
+        let c = s.chats[i]
+        out.push(cli_pad(c.id, 8u64))
+        out.push(cli_letter(c.project))
+        out.push("  ")
+        out.push(cli_cut(c.title, CLI_TITLE_WIDTH))
+        if c.unread > 0u64 {
+            let n = c.unread
+            out.push("  · $n unread")
+        }
+        if c.archived { out.push("  · archived") }
+        out.push("\n")
+    }
+    if ids.len() == 0u64 { out.push("no chats\n") }
+    out
+}
+
+/// The plain task list: ID, state, project, then the title.
+priv fn cli_render_tasks(s: bringcore.State) -> str {
+    let out = std.text.with_capacity(512u64)
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        let state = cli_state_name(t.state)
+        out.push(cli_pad(t.id, 8u64))
+        out.push(cli_pad(state, 10u64))
+        out.push(cli_pad(t.project, 12u64))
+        out.push(cli_cut(t.title, CLI_TITLE_WIDTH))
+        out.push("\n")
+    }
+    if s.tasks.len() == 0u64 { out.push("no tasks\n") }
+    out
+}
+
+/// The plain detail of one task.
+priv fn cli_render_task(t: bringcore.Task) -> str {
+    let out = std.text.with_capacity(512u64)
+    let state = cli_state_name(t.state)
+    let tries = t.tries
+    out.push("id       ${t.id}\n")
+    out.push("state    $state\n")
+    out.push("project  ${t.project}\n")
+    out.push("chat     ${t.chat}\n")
+    if t.lane is .Some(lane) {
+        let name = cli_lane_name(lane)
+        out.push("lane     $name\n")
+    }
+    out.push("tries    $tries\n")
+    out.push("title    ${t.title}\n")
+    out.push("check    ${t.check}\n")
+    if t.note.len() > 0u64 {
+        out.push("note     ${t.note}\n")
+    }
+    if t.brief.len() > 0u64 {
+        let flat = std.text.replace(t.brief, "\n", " ")
+        out.push("brief    $flat\n")
+    }
+    out
+}
+
+/// The plain project list: name, path, mode, merge rule and whether autopilot runs.
+priv fn cli_render_projects(ps: Vec<bringcore.Project>) -> str {
+    let out = std.text.with_capacity(512u64)
+    for i in 0..ps.len() {
+        let p = ps[i]
+        let mode = cli_mode_name(p.mode)
+        let merge = cli_merge_name(p.merge)
+        out.push(cli_pad(p.name, 20u64))
+        out.push(cli_pad(p.path, 36u64))
+        out.push(cli_pad(mode, 7u64))
+        out.push(cli_pad(merge, 6u64))
+        if p.autopilot {
+            out.push("autopilot\n")
+        } else {
+            out.push("manual\n")
+        }
+    }
+    if ps.len() == 0u64 { out.push("no projects\n") }
+    out
+}
+
+/// `--json` prints the body unchanged; plain prints the new ID when the daemon made one.
+priv fn cli_post_reply(body: str, json: bool) -> (u8, str, str) {
+    if json { return (0u8, body.clone(), "") }
+    let id = cli_reply_id(body)
+    if id.len() == 0u64 { return (0u8, "", "") }
+    (0u8, "$id\n", "")
+}
+
+pub fn run_command(args: Vec<str>, base: str, token: str, color: bool) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
+    let at: u64 = if args.len() > 0u64 && args[0] == "bring" { 1u64 } else { 0u64 }
+    if at >= args.len() {
+        return cli_usage("no command")
+    }
+    let verb = args[at]
+    let from = at + 1u64
+    if verb == "help" || verb == "-h" || verb == "--help" {
+        return (0u8, cli_help(), "")
+    }
+    if verb == "status" { return cli_status(args, from, base, token, color) }
+    if verb == "chat" { return cli_chat(args, from, base, token) }
+    if verb == "say" { return cli_say(args, from, base, token) }
+    if verb == "note" { return cli_note(args, from, base, token) }
+    if verb == "task" { return cli_task(args, from, base, token) }
+    if verb == "approve" { return cli_approve(args, from, base, token) }
+    if verb == "brain" { return cli_brain(args, from, base, token) }
+    if verb == "pause" { return cli_pause(args, from, base, token, true) }
+    if verb == "resume" { return cli_pause(args, from, base, token, false) }
+    if verb == "project" { return cli_project(args, from, base, token) }
+    let help = cli_help()
+    (2u8, "", "bring: unknown command \"$verb\"\n\n$help")
+}
+
+/// The whole snapshot, or the refusal to return.
+priv fn cli_snapshot(base: str, token: str) -> Result<Snapshot, (u8, str, str)> needs { http.Client } {
+    let answer: Result<str, CallError> = try {
+        call_daemon(base, token, "/v1/state", .None)?
+    }
+    let body: str = match answer {
+        .Ok(b) => b,
+        .Err(CallError.Down) => return .Err(cli_down()),
+        .Err(CallError.Said { status, why }) => return .Err(cli_said(status, why)),
+    }
+    let parsed: Result<Snapshot, std.json.Bad> = try {
+        std.json.decode<Snapshot>(body)?
+    }
+    match parsed {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(cli_unreadable("state")),
+    }
+}
+
+priv fn cli_status(args: Vec<str>, from: u64, base: str, token: str, color: bool) -> (u8, str, str) needs { http.Client } {
+    let json = cli_has(args, from, "--json")
+    let answer: Result<str, CallError> = try {
+        call_daemon(base, token, "/v1/state", .None)?
+    }
+    let body: str = match answer {
+        .Ok(b) => b,
+        .Err(CallError.Down) => return cli_down(),
+        .Err(CallError.Said { status, why }) => return cli_said(status, why),
+    }
+    if json { return (0u8, body, "") }
+    let parsed: Result<Snapshot, std.json.Bad> = try {
+        std.json.decode<Snapshot>(body)?
+    }
+    let snap: Snapshot = match parsed {
+        .Ok(s) => s,
+        .Err(_) => return cli_unreadable("state"),
+    }
+    (0u8, cli_render_status(snap, color), "")
+}
+
+/// POSTs `body` to `path` and answers with what `--json` or the plain form asks for.
+priv fn cli_post(base: str, token: str, path: str, body: str, args: Vec<str>, from: u64) -> (u8, str, str) needs { http.Client } {
+    let answer: Result<str, CallError> = try {
+        call_daemon(base, token, path, .Some(body.clone()))?
+    }
+    let reply: str = match answer {
+        .Ok(b) => b,
+        .Err(CallError.Down) => return cli_down(),
+        .Err(CallError.Said { status, why }) => return cli_said(status, why),
+    }
+    cli_post_reply(reply, cli_has(args, from, "--json"))
+}
+
+priv fn cli_chat(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    if from >= args.len() {
+        return cli_usage("chat needs new, list, title or archive")
+    }
+    let sub = args[from]
+    let after = from + 1u64
+    if sub == "list" { return cli_chat_list(args, after, base, token) }
+    if sub == "new" { return cli_chat_new(args, after, base, token) }
+    if sub == "title" { return cli_chat_title(args, after, base, token) }
+    if sub == "archive" { return cli_chat_archive(args, after, base, token) }
+    let showed = args[from]
+    cli_usage("chat has no command \"$showed\"")
+}
+
+priv fn cli_chat_list(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let json = cli_has(args, from, "--json")
+    let snap: Snapshot = match cli_snapshot(base, token) {
+        .Ok(s) => s,
+        .Err(e) => return e,
+    }
+    let state = snap.state.clone()
+    if json {
+        return (0u8, std.json.encode<Vec<bringcore.Chat>>(state.chats.clone()), "")
+    }
+    (0u8, cli_render_chats(state), "")
+}
+
+priv fn cli_chat_new(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, ["--project"], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    let project: str = cli_flag(args, from, "--project") ?? ""
+    let text = cli_join(words, 0u64)
+    let body = cli_json_new_chat(project, text)
+    cli_post(base, token, "/v1/chat", body, args, from)
+}
+
+priv fn cli_chat_title(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() < 2u64 {
+        return cli_usage("chat title takes CHAT TITLE")
+    }
+    let chat = words[0u64].clone()
+    let title = cli_join(words, 1u64)
+    let body = cli_json_title(chat, title)
+    cli_post(base, token, "/v1/title", body, args, from)
+}
+
+priv fn cli_chat_archive(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json", "--restore"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 1u64 {
+        return cli_usage("chat archive takes CHAT [--restore]")
+    }
+    let restore = cli_has(args, from, "--restore")
+    let chat = words[0u64].clone()
+    let body = cli_json_archive(chat, !restore)
+    cli_post(base, token, "/v1/archive", body, args, from)
+}
+
+priv fn cli_say(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
+    let words = match cli_bares(args, from, [], ["--json", "--wait"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() < 2u64 {
+        return cli_usage("say takes CHAT TEXT [--wait]")
+    }
+    let chat = words[0u64].clone()
+    let text = cli_join(words, 1u64)
+    let json = cli_has(args, from, "--json")
+    let wait = cli_has(args, from, "--wait")
+    let since: u64 = if wait {
+        let snap: Snapshot = match cli_snapshot(base, token) {
+            .Ok(s) => s,
+            .Err(e) => return e,
+        }
+        snap.state.seq
+    } else {
+        0u64
+    }
+    let body = cli_json_say(chat, text)
+    let answer: Result<str, CallError> = try {
+        call_daemon(base, token, "/v1/say", .Some(body))?
+    }
+    let reply: str = match answer {
+        .Ok(b) => b,
+        .Err(CallError.Down) => return cli_down(),
+        .Err(CallError.Said { status, why }) => return cli_said(status, why),
+    }
+    if wait { return cli_wait(base, token, chat, since) }
+    if json { return (0u8, reply, "") }
+    (0u8, "", "")
+}
+
+priv fn cli_note(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    let text = cli_join(words, 0u64)
+    if text.len() == 0u64 {
+        return cli_usage("note takes TEXT")
+    }
+    let body = cli_json_note(text)
+    cli_post(base, token, "/v1/note", body, args, from)
+}
+
+priv fn cli_task(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    if from >= args.len() {
+        return cli_usage("task needs add, list, show or stop")
+    }
+    let sub = args[from]
+    let after = from + 1u64
+    if sub == "add" { return cli_task_add(args, after, base, token) }
+    if sub == "list" { return cli_task_list(args, after, base, token) }
+    if sub == "show" { return cli_task_show(args, after, base, token) }
+    if sub == "stop" { return cli_task_stop(args, after, base, token) }
+    let showed = args[from]
+    cli_usage("task has no command \"$showed\"")
+}
+
+priv fn cli_task_add(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let valued: Vec<str> = ["--title", "--brief", "--check", "--chat"]
+    let words = match cli_bares(args, from, valued, ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 1u64 {
+        return cli_usage("task add takes one PROJECT, then only --title, --brief, --check, --chat")
+    }
+    let title: str = cli_flag(args, from, "--title") ?? ""
+    let check: str = cli_flag(args, from, "--check") ?? ""
+    if title.len() == 0u64 {
+        return cli_usage("task add needs --title")
+    }
+    if check.len() == 0u64 {
+        return cli_usage("task add needs --check CMD; a task without a check is refused")
+    }
+    let brief: str = cli_flag(args, from, "--brief") ?? ""
+    let chat: str = cli_flag(args, from, "--chat") ?? ""
+    let project = words[0u64].clone()
+    let body = cli_json_task(chat, project, title, brief, check)
+    cli_post(base, token, "/v1/task", body, args, from)
+}
+
+priv fn cli_task_list(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let json = cli_has(args, from, "--json")
+    let snap: Snapshot = match cli_snapshot(base, token) {
+        .Ok(s) => s,
+        .Err(e) => return e,
+    }
+    let state = snap.state.clone()
+    if json {
+        return (0u8, std.json.encode<Vec<bringcore.Task>>(state.tasks.clone()), "")
+    }
+    (0u8, cli_render_tasks(state), "")
+}
+
+priv fn cli_task_show(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 1u64 {
+        return cli_usage("task show takes TASK")
+    }
+    let id = words[0u64].clone()
+    let json = cli_has(args, from, "--json")
+    let snap: Snapshot = match cli_snapshot(base, token) {
+        .Ok(s) => s,
+        .Err(e) => return e,
+    }
+    let tasks = snap.state.tasks.clone()
+    for i in 0..tasks.len() {
+        if tasks[i].id == id {
+            let found = tasks[i].clone()
+            if json {
+                return (0u8, std.json.encode<bringcore.Task>(found), "")
+            }
+            return (0u8, cli_render_task(found), "")
+        }
+    }
+    (1u8, "", "bring: no task \"$id\"\n")
+}
+
+priv fn cli_task_stop(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 1u64 {
+        return cli_usage("task stop takes TASK")
+    }
+    let body = cli_json_task_ref(words[0u64].clone())
+    cli_post(base, token, "/v1/stop", body, args, from)
+}
+
+priv fn cli_approve(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 1u64 {
+        return cli_usage("approve takes TASK")
+    }
+    let body = cli_json_task_ref(words[0u64].clone())
+    cli_post(base, token, "/v1/approve", body, args, from)
+}
+
+priv fn cli_brain(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 2u64 {
+        return cli_usage("brain takes CHAT LANE")
+    }
+    let chat = words[0u64].clone()
+    let name = words[1u64].clone()
+    let lane: bringcore.Lane = match cli_lane(name) {
+        .Some(l) => l,
+        .None => return cli_usage("\"$name\" is not a lane; use od, codex, zai, free, claude, agy or go"),
+    }
+    let body = cli_json_brain(chat, lane)
+    cli_post(base, token, "/v1/brain", body, args, from)
+}
+
+priv fn cli_pause(args: Vec<str>, from: u64, base: str, token: str, on: bool) -> (u8, str, str) needs { http.Client } {
+    let body = cli_json_pause(on)
+    cli_post(base, token, "/v1/pause", body, args, from)
+}
+
+priv fn cli_project(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    if from >= args.len() {
+        return cli_usage("project needs add, list or remove")
+    }
+    let sub = args[from]
+    let after = from + 1u64
+    if sub == "list" { return cli_project_list(args, after, base, token) }
+    if sub == "add" { return cli_project_add(args, after, base, token) }
+    if sub == "remove" { return cli_project_remove(args, after, base, token) }
+    let showed = args[from]
+    cli_usage("project has no command \"$showed\"")
+}
+
+priv fn cli_project_list(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let json = cli_has(args, from, "--json")
+    let snap: Snapshot = match cli_snapshot(base, token) {
+        .Ok(s) => s,
+        .Err(e) => return e,
+    }
+    let projects = snap.projects.clone()
+    if json {
+        return (0u8, std.json.encode<Vec<bringcore.Project>>(projects), "")
+    }
+    (0u8, cli_render_projects(projects), "")
+}
+
+priv fn cli_project_add(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let valued: Vec<str> = ["--mode", "--merge", "--autopilot"]
+    let words = match cli_bares(args, from, valued, ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 2u64 {
+        return cli_usage("project add takes NAME PATH")
+    }
+    let name = words[0u64].clone()
+    let path = words[1u64].clone()
+    let mode: bringcore.Mode = match cli_flag(args, from, "--mode") {
+        .None => .Local,
+        .Some(m) => if m == "local" { .Local } else if m == "pr" { .Pr } else { return cli_usage("--mode takes local or pr") },
+    }
+    let merge: bringcore.Merge = match cli_flag(args, from, "--merge") {
+        .None => .Ask,
+        .Some(m) => if m == "ask" { .Ask } else if m == "auto" { .Auto } else { return cli_usage("--merge takes ask or auto") },
+    }
+    let autopilot: bool = match cli_flag(args, from, "--autopilot") {
+        .None => true,
+        .Some(v) => std.num.parse_bool(v) ?? false,
+    }
+    let body = cli_json_project_add(name, path, mode, merge, autopilot)
+    cli_post(base, token, "/v1/project", body, args, from)
+}
+
+priv fn cli_project_remove(args: Vec<str>, from: u64, base: str, token: str) -> (u8, str, str) needs { http.Client } {
+    let words = match cli_bares(args, from, [], ["--json"]) {
+        .Ok(w) => w,
+        .Err(why) => return cli_usage(why),
+    }
+    if words.len() != 1u64 {
+        return cli_usage("project remove takes NAME")
+    }
+    let body = cli_json_project_remove(words[0u64].clone())
+    cli_post(base, token, "/v1/project/remove", body, args, from)
+}
+
+/// Polls events for this chat's turn. Prints the agent's text and stops when the turn ends.
+priv fn cli_wait(base: str, token: str, chat: str, since: u64) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
+    let out = std.text.with_capacity(512u64)
+    let seq = since
+    let deadline = std.sys.Clock.now() + CLI_WAIT_NS
+    let polls = 0u64
+    while polls < CLI_WAIT_POLLS {
+        let answer: Result<str, CallError> = try {
+            call_daemon(base, token, "/v1/events?since=$seq", .None)?
+        }
+        let body: str = match answer {
+            .Ok(b) => b,
+            .Err(CallError.Down) => return cli_down(),
+            .Err(CallError.Said { status, why }) => return cli_said(status, why),
+        }
+        let parsed: Result<Vec<bringcore.Event>, std.json.Bad> = try {
+            std.json.decode<Vec<bringcore.Event>>(body)?
+        }
+        let events: Vec<bringcore.Event> = match parsed {
+            .Ok(v) => v,
+            .Err(_) => return cli_unreadable("events"),
+        }
+        let done = false
+        for i in 0..events.len() {
+            let e = events[i]
+            if e.seq > seq { seq = e.seq }
+            if e.chat != chat { continue }
+            match e.kind {
+                bringcore.Kind.AgentText => {
+                    out.push(e.text)
+                    out.push("\n")
+                },
+                bringcore.Kind.TurnDone => done = true,
+                bringcore.Kind.TurnFailed => {
+                    return (1u8, out, "bring: the agent failed: ${e.text}\n")
+                },
+                _ => (),
+            }
+        }
+        if done { return (0u8, out, "") }
+        if std.sys.Clock.now() >= deadline {
+            return (1u8, out, "bring: no answer yet; the agent is still busy\n")
+        }
+        std.sys.Clock.sleep(std.time.millis(CLI_WAIT_NAP_MS))
+        polls += 1u64
+    }
+    (1u8, out, "bring: no answer yet; the agent is still busy\n")
+}
+
+priv fn cli_json_new_chat(project: str, text: str) -> str {
+    std.json.encode<CliNewChat>(CliNewChat { project: project.clone(), text: text.clone() })
+}
+
+priv fn cli_json_title(chat: str, title: str) -> str {
+    std.json.encode<CliTitle>(CliTitle { chat: chat.clone(), title: title.clone() })
+}
+
+priv fn cli_json_archive(chat: str, on: bool) -> str {
+    std.json.encode<CliArchive>(CliArchive { chat: chat.clone(), on: on })
+}
+
+priv fn cli_json_note(text: str) -> str {
+    std.json.encode<CliNote>(CliNote { text: text.clone() })
+}
+
+priv fn cli_json_say(chat: str, text: str) -> str {
+    std.json.encode<CliSay>(CliSay { chat: chat.clone(), text: text.clone() })
+}
+
+priv fn cli_json_task(chat: str, project: str, title: str, brief: str, check: str) -> str {
+    std.json.encode<CliTask>(CliTask {
+        chat: chat.clone(),
+        project: project.clone(),
+        title: title.clone(),
+        brief: brief.clone(),
+        check: check.clone(),
+    })
+}
+
+priv fn cli_json_task_ref(task: str) -> str {
+    std.json.encode<CliTaskRef>(CliTaskRef { task: task.clone() })
+}
+
+priv fn cli_json_brain(chat: str, lane: bringcore.Lane) -> str {
+    std.json.encode<CliBrain>(CliBrain { chat: chat.clone(), lane: lane })
+}
+
+priv fn cli_json_pause(on: bool) -> str {
+    std.json.encode<CliPause>(CliPause { on: on })
+}
+
+priv fn cli_json_project_add(name: str, path: str, mode: bringcore.Mode, merge: bringcore.Merge, autopilot: bool) -> str {
+    std.json.encode<CliProject>(CliProject {
+        name: name.clone(),
+        path: path.clone(),
+        mode: mode,
+        merge: merge,
+        autopilot: autopilot,
+    })
+}
+
+priv fn cli_json_project_remove(name: str) -> str {
+    std.json.encode<CliProjectName>(CliProjectName { name: name.clone() })
+}

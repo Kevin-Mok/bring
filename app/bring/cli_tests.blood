@@ -1,0 +1,637 @@
+/// Tests for the `commands` card: every verb, plain and JSON output, and the four exit codes.
+/// Every daemon call goes through `http.Client.Stub`, so no socket is opened and no token is real.
+namespace bring
+
+priv const CLI_TEST_BASE: str = "http://127.0.0.1:7410"
+priv const CLI_TEST_TOKEN: str = "agent-1"
+
+priv fn cli_test_chat(
+    id: str,
+    title: str,
+    project: str,
+    last_ms: i64,
+    archived: bool,
+    unread: u64,
+) -> bringcore.Chat {
+    bringcore.Chat {
+        id: id.clone(),
+        title: title.clone(),
+        project: project.clone(),
+        archived,
+        last_ms,
+        brain: bringcore.Brain { lane: .Claude, model: "sonnet", effort: "low" },
+        unread,
+    }
+}
+
+priv fn cli_test_task(
+    id: str,
+    title: str,
+    state: bringcore.TaskState,
+    lane: Option<bringcore.Lane>,
+) -> bringcore.Task {
+    bringcore.Task {
+        id: id.clone(),
+        chat: "c-1",
+        project: "fondly",
+        title: title.clone(),
+        brief: "do the thing",
+        check: "scripts/check",
+        state,
+        lane,
+    }
+}
+
+priv fn cli_test_state(
+    seq: u64,
+    paused: bool,
+    move chats: Vec<bringcore.Chat>,
+    move tasks: Vec<bringcore.Task>,
+) -> bringcore.State {
+    bringcore.State { seq, paused, chats, tasks }
+}
+
+/// Runs one command as the agent, with color off unless asked.
+priv fn cli_test_run(args: Vec<str>, color: bool) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
+    run_command(args, CLI_TEST_BASE, CLI_TEST_TOKEN, color)
+}
+
+/// Runs one command with `token` and no color.
+priv fn cli_test_run_as(args: Vec<str>, token: str) -> (u8, str, str) needs { http.Client, std.sys.Clock } {
+    run_command(args, CLI_TEST_BASE, token, false)
+}
+
+/// Position of `needle` in `hay`, or a value past the end when it is absent.
+priv fn cli_test_at(hay: str, needle: str) -> u64 {
+    std.text.find(hay, needle) ?? 999_999u64
+}
+
+/// The two lanes every status test shows: one usable and one throttled.
+priv fn cli_test_lanes() -> Vec<bringcore.LaneQuota> {
+    [
+        bringcore.LaneQuota {
+            lane: .Claude,
+            status: .UseNow,
+            five_hour_left: 1.0,
+            week_left: 2.0,
+            model: "sonnet",
+        },
+        bringcore.LaneQuota {
+            lane: .Go,
+            status: .Throttle,
+            five_hour_left: 0.0,
+            week_left: 0.0,
+            model: "opencode-go/deepseek-v4.1-flash",
+        },
+    ]
+}
+
+test "cli_status_plain_shows_state_and_lanes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let chats: Vec<bringcore.Chat> = [
+            cli_test_chat("c1", "Sidebar polish", "fondly", 300i64, false, 2u64),
+            cli_test_chat("c2", "Plan next week", "", 100i64, false, 0u64),
+        ]
+        let tasks: Vec<bringcore.Task> = [
+            cli_test_task("t1", "Fix help", .Ready, .Some(.Od)),
+            cli_test_task("t2", "Merge me", .Running, .Some(.Claude)),
+        ]
+        let state: bringcore.State = cli_test_state(7u64, true, chats, tasks)
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot {
+            state: state,
+            lanes: cli_test_lanes(),
+        })
+        let (code, out, err) = cli_test_run(["status"], false)
+        assert code == 0u8
+        assert err == ""
+        assert std.text.contains(out, "seq 7")
+        assert std.text.contains(out, "paused yes")
+        assert std.text.contains(out, "chats 2")
+        assert std.text.contains(out, "tasks 2")
+        assert std.text.contains(out, "ready 1")
+        assert std.text.contains(out, "running 1")
+        assert std.text.contains(out, "use-now")
+        assert std.text.contains(out, "throttle")
+        assert std.text.contains(out, "sonnet")
+    }
+}
+
+test "cli_status_json_echoes_the_daemon_body" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let body: str = r#"{"state":{"seq":7},"lanes":[],"projects":[]}"#
+        http.ClientStubCtrl.on_get("/v1/state", 200u16, body)
+        let (code, out, err) = cli_test_run(["status", "--json"], false)
+        assert code == 0u8
+        assert out == body
+        assert err == ""
+    }
+}
+
+test "cli_down_daemon_exits_3_and_names_the_fix" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let (code, out, err) = cli_test_run(["status"], false)
+        assert code == 3u8
+        assert out == ""
+        assert std.text.contains(err, "bring serve")
+    }
+}
+
+test "cli_refused_call_exits_1_and_names_the_reason" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/task", 422u16, r#"{"error":"no check command"}"#)
+        let args: Vec<str> = [
+            "task", "add", "fondly", "--title", "T", "--brief", "B", "--check", "true",
+        ]
+        let (code, out, err) = cli_test_run(args, false)
+        assert code == 1u8
+        assert out == ""
+        assert std.text.contains(err, "no check command")
+        assert std.text.contains(err, "422")
+    }
+}
+
+test "cli_unknown_verb_exits_2_and_calls_nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let (code, out, err) = cli_test_run(["frobnicate"], false)
+        assert code == 2u8
+        assert out == ""
+        assert std.text.contains(err, "status")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "cli_help_lists_every_command" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let (code, out, err) = cli_test_run(["help"], false)
+        assert code == 0u8
+        assert err == ""
+        let words: Vec<str> = [
+            "status", "chat", "say", "note", "task", "approve", "brain", "pause", "project",
+        ]
+        for w in words {
+            assert std.text.contains(out, w)
+        }
+        assert std.text.contains(out, "3")
+    }
+}
+
+test "cli_chat_new_posts_project_and_text_and_prints_the_id" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat", 200u16, r#"{"id":"c-9"}"#)
+        let args: Vec<str> = ["chat", "new", "--project", "fondly", "Fix", "it"]
+        let (code, out, err) = cli_test_run(args, false)
+        assert code == 0u8
+        assert out == "c-9\n"
+        assert err == ""
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "cli_chat_new_json_body_matches_the_api" {
+    assert cli_json_new_chat("fondly", "Fix it")
+        == r#"{"project":"fondly","text":"Fix it"}"#
+    assert cli_json_new_chat("", "") == r#"{"project":"","text":""}"#
+    assert cli_json_new_chat("a", r#"say "hi""#)
+        == r#"{"project":"a","text":"say \"hi\""}"#
+}
+
+test "cli_chat_new_without_a_project_means_all_projects" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/chat", 200u16, r#"{"id":"c-2"}"#)
+        let (code, out, _) = cli_test_run(["chat", "new", "Plan", "next", "week"], false)
+        assert code == 0u8
+        assert out == "c-2\n"
+    }
+}
+
+test "cli_chat_list_shows_recent_first_with_letter_and_archived" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let chats: Vec<bringcore.Chat> = [
+            cli_test_chat("c1", "Sidebar polish", "fondly", 100i64, false, 0u64),
+            cli_test_chat("c2", "Plan next week", "", 300i64, false, 0u64),
+            cli_test_chat("c3", "Old topic", "ranger", 50i64, true, 0u64),
+        ]
+        let state: bringcore.State = cli_test_state(
+            3u64, false, chats, Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        let (code, out, err) = cli_test_run(["chat", "list"], false)
+        assert code == 0u8
+        assert err == ""
+        assert cli_test_at(out, "Plan next week") < cli_test_at(out, "Sidebar polish")
+        assert cli_test_at(out, "Sidebar polish") < cli_test_at(out, "Old topic")
+        assert std.text.contains(out, "archived")
+        assert std.text.contains(out, "c1")
+    }
+}
+
+test "cli_chat_list_json_is_the_chat_array" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let chats: Vec<bringcore.Chat> = [
+            cli_test_chat("c1", "Sidebar polish", "fondly", 100i64, false, 0u64),
+        ]
+        let state: bringcore.State = cli_test_state(
+            3u64, false, chats, Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        let (code, out, _) = cli_test_run(["chat", "list", "--json"], false)
+        assert code == 0u8
+        assert std.text.starts_with(out, "[")
+        assert std.text.contains(out, r#""id":"c1""#)
+    }
+}
+
+test "cli_chat_title_posts_chat_and_title" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/title", 200u16, r#"{"id":""}"#)
+        let (code, out, err) = cli_test_run(["chat", "title", "c1", "Sidebar", "polish"], false)
+        assert code == 0u8
+        assert out == ""
+        assert err == ""
+    }
+    assert cli_json_title("c1", "Sidebar polish")
+        == r#"{"chat":"c1","title":"Sidebar polish"}"#
+}
+
+test "cli_chat_archive_and_restore_ask_for_the_right_flag" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/archive", 200u16, r#"{"id":""}"#)
+        let (code_on, _, _) = cli_test_run(["chat", "archive", "c1"], false)
+        assert code_on == 0u8
+        let (code_off, _, _) = cli_test_run(["chat", "archive", "c1", "--restore"], false)
+        assert code_off == 0u8
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+    assert cli_json_archive("c1", true) == r#"{"chat":"c1","on":true}"#
+    assert cli_json_archive("c1", false) == r#"{"chat":"c1","on":false}"#
+}
+
+test "cli_note_posts_the_words_joined" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/note", 200u16, r#"{"id":""}"#)
+        let (code, out, err) = cli_test_run(["note", "keep", "diffs", "small"], false)
+        assert code == 0u8
+        assert out == ""
+        assert err == ""
+    }
+    assert cli_json_note("keep diffs small") == r#"{"text":"keep diffs small"}"#
+}
+
+test "cli_say_posts_the_message" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/say", 200u16, r#"{"id":""}"#)
+        let (code, out, err) = cli_test_run(["say", "c1", "status", "now?"], false)
+        assert code == 0u8
+        assert out == ""
+        assert err == ""
+    }
+    assert cli_json_say("c1", "status now?") == r#"{"chat":"c1","text":"status now?"}"#
+}
+
+test "cli_say_without_text_exits_2_and_calls_nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let (code, out, err) = cli_test_run(["say"], false)
+        assert code == 2u8
+        assert out == ""
+        assert std.text.contains(err, "say")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "cli_say_wait_prints_this_chats_answer_and_stops_on_done" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let state: bringcore.State = cli_test_state(
+            1u64, false, Vec.new<bringcore.Chat>(), Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        http.ClientStubCtrl.on_post("/v1/say", 200u16, r#"{"id":""}"#)
+        http.ClientStubCtrl.on_get(
+            "/v1/events",
+            200u16,
+            r#"[{"seq":2,"at_ms":2,"kind":"AgentText","chat":"c1","text":"done it"},{"seq":3,"at_ms":3,"kind":"AgentText","chat":"c2","text":"secret"},{"seq":4,"at_ms":4,"kind":"TurnDone","chat":"c1"}]"#,
+        )
+        let (code, out, err) = cli_test_run(["say", "c1", "go", "--wait"], false)
+        assert code == 0u8
+        assert out == "done it\n"
+        assert err == ""
+        assert !std.text.contains(out, "secret")
+    }
+}
+
+test "cli_say_wait_reports_a_failed_turn_with_exit_1" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let state: bringcore.State = cli_test_state(
+            1u64, false, Vec.new<bringcore.Chat>(), Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        http.ClientStubCtrl.on_post("/v1/say", 200u16, r#"{"id":""}"#)
+        http.ClientStubCtrl.on_get(
+            "/v1/events",
+            200u16,
+            r#"[{"seq":2,"at_ms":2,"kind":"TurnFailed","chat":"c1","text":"check failed"}]"#,
+        )
+        let (code, out, err) = cli_test_run(["say", "c1", "go", "--wait"], false)
+        assert code == 1u8
+        assert out == ""
+        assert std.text.contains(err, "check failed")
+    }
+}
+
+test "cli_task_add_posts_every_field" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/task", 200u16, r#"{"id":"t-1"}"#)
+        let args: Vec<str> = [
+            "task", "add", "ranger-tui", "--title", "fix help", "--brief", "one file",
+            "--check", "scripts/check cli.blood 12", "--chat", "c-4",
+        ]
+        let (code, out, err) = cli_test_run(args, false)
+        assert code == 0u8
+        assert out == "t-1\n"
+        assert err == ""
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    assert cli_json_task("c-4", "ranger-tui", "fix help", "one file", "scripts/check")
+        == r#"{"chat":"c-4","project":"ranger-tui","title":"fix help","brief":"one file","check":"scripts/check"}"#
+}
+
+test "cli_task_add_needs_a_check_command" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let args: Vec<str> = ["task", "add", "fondly", "--title", "T", "--brief", "B"]
+        let (code, out, err) = cli_test_run(args, false)
+        assert code == 2u8
+        assert out == ""
+        assert std.text.contains(err, "--check")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "cli_task_add_refuses_an_unknown_flag_and_a_second_project" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let args: Vec<str> = [
+            "task", "add", "fondly", "extra", "--title", "T", "--brief", "B", "--check", "true",
+        ]
+        let (code, out, err) = cli_test_run(args, false)
+        assert code == 2u8
+        assert out == ""
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let args2: Vec<str> = [
+            "task", "add", "fondly", "--nope", "x", "--title", "T", "--brief", "B", "--check", "true",
+        ]
+        let (code2, _, err2) = cli_test_run(args2, false)
+        assert code2 == 2u8
+        assert std.text.contains(err2, "--nope")
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let args3: Vec<str> = [
+            "task", "add", "fondly", "--title", "--brief", "B", "--check", "true",
+        ]
+        let (code3, _, err3) = cli_test_run(args3, false)
+        assert code3 == 2u8
+        assert std.text.contains(err3, "--title")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "cli_task_list_shows_state_project_and_title" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let tasks: Vec<bringcore.Task> = [
+            cli_test_task("t1", "Fix help", .Running, .Some(.Od)),
+            cli_test_task("t2", "Merge me", .Ready, .Some(.Claude)),
+        ]
+        let state: bringcore.State = cli_test_state(
+            4u64, false, Vec.new<bringcore.Chat>(), tasks
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        let (code, out, err) = cli_test_run(["task", "list"], false)
+        assert code == 0u8
+        assert err == ""
+        assert std.text.contains(out, "running")
+        assert std.text.contains(out, "ready")
+        assert std.text.contains(out, "Fix help")
+        assert std.text.contains(out, "fondly")
+    }
+}
+
+test "cli_task_list_json_is_the_task_array" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let tasks: Vec<bringcore.Task> = [cli_test_task("t1", "Fix help", .Running, .Some(.Od))]
+        let state: bringcore.State = cli_test_state(
+            4u64, false, Vec.new<bringcore.Chat>(), tasks
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        let (code, out, _) = cli_test_run(["task", "list", "--json"], false)
+        assert code == 0u8
+        assert std.text.starts_with(out, "[")
+        assert std.text.contains(out, r#""id":"t1""#)
+    }
+}
+
+test "cli_task_show_prints_every_field" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let tasks: Vec<bringcore.Task> = [cli_test_task("t1", "Fix help", .Ready, .Some(.Od))]
+        let state: bringcore.State = cli_test_state(
+            4u64, false, Vec.new<bringcore.Chat>(), tasks
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        let (code, out, err) = cli_test_run(["task", "show", "t1"], false)
+        assert code == 0u8
+        assert err == ""
+        assert std.text.contains(out, "ready")
+        assert std.text.contains(out, "fondly")
+        assert std.text.contains(out, "scripts/check")
+        assert std.text.contains(out, "od")
+        assert std.text.contains(out, "c-1")
+    }
+}
+
+test "cli_task_show_of_an_unknown_task_exits_1" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let state: bringcore.State = cli_test_state(
+            4u64, false, Vec.new<bringcore.Chat>(), Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot { state: state })
+        let (code, out, err) = cli_test_run(["task", "show", "nope"], false)
+        assert code == 1u8
+        assert out == ""
+        assert std.text.contains(err, "nope")
+    }
+}
+
+test "cli_task_stop_and_approve_post_the_task_id" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/stop", 200u16, r#"{"id":""}"#)
+        http.ClientStubCtrl.on_post("/v1/approve", 200u16, r#"{"id":""}"#)
+        let (stop_code, _, _) = cli_test_run(["task", "stop", "t1"], false)
+        assert stop_code == 0u8
+        let (approve_code, _, _) = cli_test_run(["approve", "t1"], false)
+        assert approve_code == 0u8
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+    assert cli_json_task_ref("t1") == r#"{"task":"t1"}"#
+}
+
+test "cli_brain_posts_the_lane_name_and_refuses_an_unknown_one" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/brain", 200u16, r#"{"id":""}"#)
+        let (code, out, err) = cli_test_run(["brain", "c1", "zai"], false)
+        assert code == 0u8
+        assert out == ""
+        assert err == ""
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+    assert cli_json_brain("c1", bringcore.Lane.Zai) == r#"{"chat":"c1","lane":"Zai"}"#
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let (code, _, err) = cli_test_run(["brain", "c1", "gpt"], false)
+        assert code == 2u8
+        assert std.text.contains(err, "gpt")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "cli_pause_and_resume_post_the_flag" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/pause", 200u16, r#"{"id":""}"#)
+        let (pause_code, _, _) = cli_test_run(["pause"], false)
+        assert pause_code == 0u8
+        let (resume_code, _, _) = cli_test_run(["resume"], false)
+        assert resume_code == 0u8
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+    assert cli_json_pause(true) == r#"{"on":true}"#
+    assert cli_json_pause(false) == r#"{"on":false}"#
+}
+
+test "cli_project_list_shows_name_path_mode_and_merge" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let projects: Vec<bringcore.Project> = [
+            bringcore.Project {
+                name: "fondly",
+                path: "/home/example/fondly",
+                mode: .Local,
+                merge: .Ask,
+                autopilot: true,
+            },
+            bringcore.Project {
+                name: "ranger-tui",
+                path: "/home/example/ranger-tui",
+                mode: .Pr,
+                merge: .Auto,
+                autopilot: false,
+            },
+        ]
+        let state: bringcore.State = cli_test_state(
+            1u64, false, Vec.new<bringcore.Chat>(), Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Get, "/v1/state", 200u16, Snapshot { state: state, projects: projects },
+        )
+        let (code, out, err) = cli_test_run(["project", "list"], false)
+        assert code == 0u8
+        assert err == ""
+        assert std.text.contains(out, "fondly")
+        assert std.text.contains(out, "/home/example/fondly")
+        assert std.text.contains(out, "local")
+        assert std.text.contains(out, "ask")
+        assert std.text.contains(out, "pr")
+        assert std.text.contains(out, "auto")
+    }
+}
+
+test "cli_project_add_and_remove_post_the_project" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/project", 200u16, r#"{"id":""}"#)
+        http.ClientStubCtrl.on_post("/v1/project/remove", 200u16, r#"{"id":""}"#)
+        let args: Vec<str> = ["project", "add", "ai-blog", "/home/example/ai-blog"]
+        let (add_code, out, err) = cli_test_run(args, false)
+        assert add_code == 0u8
+        assert out == ""
+        assert err == ""
+        let (remove_code, _, _) = cli_test_run(["project", "remove", "ai-blog"], false)
+        assert remove_code == 0u8
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+    assert cli_json_project_add("ai-blog", "/home/example/ai-blog", .Local, .Ask, true)
+        == r#"{"name":"ai-blog","path":"/home/example/ai-blog","mode":"Local","merge":"Ask","autopilot":true}"#
+    assert cli_json_project_remove("ai-blog") == r#"{"name":"ai-blog"}"#
+}
+
+test "cli_bad_usage_names_the_command" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let (code, out, err) = cli_test_run(["chat", "title"], false)
+        assert code == 2u8
+        assert out == ""
+        assert std.text.contains(err, "chat")
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let (code2, _, _) = cli_test_run([], false)
+        assert code2 == 2u8
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "cli_status_with_no_color_writes_no_escape" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        let state: bringcore.State = cli_test_state(
+            1u64, false, Vec.new<bringcore.Chat>(), Vec.new<bringcore.Task>()
+        )
+        http.ClientStubCtrl.on_json(
+            http.Method.Get, "/v1/state", 200u16, Snapshot { state: state, lanes: cli_test_lanes() },
+        )
+        let (plain_code, plain, _) = cli_test_run(["status"], false)
+        assert plain_code == 0u8
+        assert !std.text.contains(plain, "\x1b[")
+        let (color_code, color, _) = cli_test_run(["status"], true)
+        assert color_code == 0u8
+        assert std.text.contains(color, "\x1b[")
+        assert std.text.contains(color, "\x1b[0m")
+    }
+}
+
+test "cli_sends_the_token_and_nothing_when_it_is_empty" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/v1/state", 200u16, r#"{"state":{"seq":1},"lanes":[],"projects":[]}"#)
+        let (code, _, _) = cli_test_run_as(["status"], "owner-9")
+        assert code == 0u8
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "$CLI_TEST_BASE/v1/state"
+        if sent[0].headers.clone().get("authorization") is .Some(tok) {
+            assert tok == "Bearer owner-9"
+        } else {
+            assert false
+        }
+        http.ClientStubCtrl.clear_requests()
+        let (empty_code, _, _) = cli_test_run_as(["status"], "")
+        assert empty_code == 0u8
+        let sent2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent2.len() == 1u64
+        assert sent2[0].headers.clone().get("authorization").is_none()
+    }
+}
+
+test "cli_call_daemon_maps_each_failure" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_error(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/state" },
+            http.RequestError.Connect { detail: "refused" },
+        )
+        let down: str = try {
+            call_daemon(CLI_TEST_BASE, CLI_TEST_TOKEN, "/v1/state", .None)?
+        } catch {
+            CallError.Down => "down",
+            CallError.Said { status, why: _ } => "said $status",
+        }
+        assert down == "down"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v1/state", 401u16, "")
+        let unauth: str = try {
+            call_daemon(CLI_TEST_BASE, "bad", "/v1/state", .None)?
+        } catch {
+            CallError.Down => "down",
+            CallError.Said { status, why } => "$status $why",
+        }
+        assert unauth == "401 the token was refused"
+        http.ClientStubCtrl.on_post("/v1/note", 200u16, r#"{"id":"n-1"}"#)
+        let ok: str = call_daemon(CLI_TEST_BASE, CLI_TEST_TOKEN, "/v1/note", .Some(cli_json_note("hi"))) ?? "?"
+        assert ok == r#"{"id":"n-1"}"#
+    }
+}
