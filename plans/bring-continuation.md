@@ -53,11 +53,13 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   `daemon.blood` PASS 30, `blood lint` 0 warnings, `blood test` 369 passed.
   Work stayed in the daemon checkout as written, so the duplicate `eb3df8d`
   branch stays alone.
-- [ ] **phone-page** at `984f0e8`. Review only the six web files in the card.
+- [x] **phone-page** at `984f0e8`. Review only the six web files in the card.
   Require `node --test web/page_test.mjs` with at least 14 passes. Check at 412
   and 1200 px using Chrome and fake data. Verify token removal from the URL,
   text-only rendering, same-origin requests, and explicit approval. Preserve
   drafts after failed sends. Any fixes use `fix(web): finish phone chat controls`.
+  Done: `4adde6b`, 27 tests (23 before) and 0 fail, 412 px overflow 0 from 48,
+  drawer edge 44 px from 10, a second tap sends exactly one approve.
 - [ ] **gui-parts** at `2a3711f`. Continue the modified `app/gui/parts.blood`
   and untracked `parts_tests.blood` there. Verify the 412 and 1200 px layouts,
   keyboard focus, approval sheet and long history. Require
@@ -129,3 +131,15 @@ from the wrong directory. All execution checks above await fresh results.
   `70000`, `7410x`, `-1`, `port` all refused naming BRING_PORT; base is the
   loopback literal only. Fresh orchestrator rerun on the rebased main: lint 0,
   `blood test` 369 passed 0 failed, ui 24, main 7, daemon 30.
+- phone-page, 2026-12-24, same worker session. It measured first: 412 px had
+  `scrollWidth 460` against `clientWidth 412`, the drawer edge was 10 px wide,
+  and going back to a `#token` address showed the token again because a link
+  tapped while the page was already loaded is only a `hashchange`. `4adde6b`
+  adds `takeToken` plus a `hashchange` step, `approveReady(state, sending)` with
+  a fresh task re-check and a disabled button while in flight, `keepsDraft`
+  clearing the composer only on 2xx, `minmax(0, 1fr)` and `min-width: 0` on the
+  chat header rows, and a 44 px drawer edge painted under the header and
+  composer. Orchestrator review: four new tests and no deleted or weakened
+  assertion, 23 became 27, and the worker's Chrome numbers at 412 px, 1200 px,
+  412 x 430 and 320 px never overflow. Merge, then `node --test` 27 pass on
+  main. Physical Pixel 9 over mobile data stays open for the daily-use check.
