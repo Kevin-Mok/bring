@@ -231,3 +231,38 @@ test "land refuses when the checkout is not on main" {
         assert main_sha(repo)? == tree_t_git(repo, ["rev-parse", "main"])?.stdout.trim()
     }
 }
+
+test "diff_stat leaves out commits that main gained later" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-moved")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let tree: str = add(repo, "c1", "${base}/trees")?
+        std.sys.write_text("${tree}/a.txt", "two\n")?
+        std.sys.write_text("${repo}/later.txt", "x\n")?
+        let _ = tree_t_git(repo, ["add", "-A"])?
+        let _ = tree_t_git(repo, ["commit", "-q", "-m", "later"])?
+        let stat: str = diff_stat(tree)?
+        assert stat.contains("a.txt")
+        assert !stat.contains("later.txt")
+    }
+}
+
+test "a hook left in the shared .git never runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-hook")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        std.sys.Fs.make_dir_all("${repo}/.git/hooks")?
+        let hook: str = "${repo}/.git/hooks/post-checkout"
+        std.sys.write_text(hook, "#!/bin/sh\ntouch ${base}/ran\n")?
+        let chmod: std.sys.Command = std.sys.command("chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, hook)
+        let _ = std.sys.Process.run(chmod)?
+        let _ = add(repo, "c1", "${base}/trees")?
+        assert !(std.sys.Fs.exists("${base}/ran")?)
+    }
+}

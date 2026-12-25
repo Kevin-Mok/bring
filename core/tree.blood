@@ -12,6 +12,9 @@ priv fn tree_command(dir: str, args: Vec<str>) -> std.sys.Command {
     std.sys.arg(mut cmd, "user.email=bring@localhost")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "commit.gpgsign=false")
+    // An agent can write to the shared .git, so a hook found there must not run outside its sandbox.
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
     for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
     cmd
 }
@@ -73,7 +76,7 @@ pub fn add(repo: str, task: str, root: str) -> str needs { std.sys.Process } fai
     let path: str = std.path.join(root, task)
     let existing = tree_try(path.clone(), ["rev-parse", "--show-toplevel"])
     if existing is .Some(output) {
-        if tree_clean(output) { return path }
+        if tree_clean(output) && output.stdout.trim() == path { return path }
     }
     let branch: str = "bring/$task"
     let known = tree_try(repo, ["rev-parse", "--verify", "--quiet", branch.clone()])
@@ -92,7 +95,7 @@ pub fn main_sha(repo: str) -> str needs { std.sys.Process } fails { Refused } {
 }
 
 pub fn diff_stat(tree: str) -> str needs { std.sys.Process } fails { Refused } {
-    tree_ok(tree, ["diff", "--stat", "main"])?.stdout.trim()
+    tree_ok(tree, ["diff", "--stat", "--merge-base", "main"])?.stdout.trim()
 }
 
 pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } {
@@ -102,7 +105,7 @@ pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } {
     if head != "main" { fail Refused { why: "checkout is on $head, not main" } }
     let main_paths: Vec<str> = tree_paths(tree_ok(repo, ["status", "--porcelain"])?.stdout)
     let task_paths: Vec<str> = tree_paths(tree_ok(tree, ["status", "--porcelain"])?.stdout)
-    let changed: Vec<str> = tree_ok(tree, ["diff", "--name-only", "main"])?.stdout.lines()
+    let changed: Vec<str> = tree_ok(tree, ["diff", "--name-only", "--merge-base", "main"])?.stdout.lines()
     for i in 0..changed.len() {
         let path: str = changed[i].clone()
         if !path.is_empty() && !task_paths.contains(path.clone()) { task_paths.push(path) }
