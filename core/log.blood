@@ -1,0 +1,7 @@
+/// The event log on disk.
+/// The card `event-log` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn append(dir: str, e: Event) needs { std.sys.Fs } fails { std.sys.IoError } { () }
+
+pub fn load(dir: str) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { [] }

@@ -1,0 +1,7 @@
+/// `bringcore`: chats, tasks, lanes and the rules between them. No drawing, no HTTP.
+Package {
+    name: "bringcore"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: [.Env, .Fs, .Process]
+}

@@ -1,0 +1,5 @@
+/// Decides what to launch next.
+/// The card `autopilot-step` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn next(s: State, q: Vec<LaneQuota>, outside_od: u64, load1: f64, quota_age_ms: i64, now_ms: i64, last_ask_ms: i64) -> Vec<Act> { [] }

@@ -18,6 +18,11 @@ Each line was refused by the compiler or failed on a real machine.
 | `use a.b` | no imports; write the full name |
 | `std.test.TempDir` | `std.r#test.TempDir`, because `test` is a keyword |
 | `std.HashMap`, `std.collections` | `Map`, `Set`, `Vec` |
+| `\$` in a string | `$$` for a literal dollar sign |
+| `let _ = fork { f() }` | A task is linear: `let t = fork { f() }`, then `std.tasks.Task.join_ok(move t)`. For many, use `std.tasks.par_for(items, { x => f(x) })` |
+| `std.sync.Shared.with(s, { a => a.fetch_add(..) })` in a service | `std.sync.Shared.with_mutex(s, { mut n => n += 1 })` |
+| A linear value, then `?` before it is closed | Wrap each risky call in its own `try { .. } catch { .. }`, and close at the end |
+| `service X` used inside `fork` or `par_for` | `shareable service X`, with state in `Shared<Mutex<T>>` |
 
 `mut` and `move` are written at the call too: `f(mut x, move y)`. A method's receiver does not need it.
 

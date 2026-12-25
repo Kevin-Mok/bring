@@ -1,0 +1,8 @@
+Reading additional input from stdin. Close stdin to start the turn.
+{"type":"thread.started","thread_id":"01a2aa97-feb2-7791-bc52-10d67d93b4fb"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.","severity":"warning"}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.","severity":"warning"}}
+{"type":"item.completed","item":{"id":"item_2","type":"error","message":"Model metadata for `no-such-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"error","message":"The 'no-such-model' model is not supported when using Codex with a ChatGPT account."}
+{"type":"turn.failed","error":{"message":"The 'no-such-model' model is not supported when using Codex with a ChatGPT account."}}

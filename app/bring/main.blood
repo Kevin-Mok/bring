@@ -1,0 +1,4 @@
+/// Entry point. The card `tui-join` fills it in.
+namespace bring
+
+pub fn main() -> u8 { 0 }

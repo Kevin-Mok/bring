@@ -1,0 +1,939 @@
+{
+  "schema_version": 3,
+  "generated_at": "2026-12-25T00:26:56.040449+00:00",
+  "generated_ts": 1798158416.0404491,
+  "toronto": "Thu 2026-12-24 19:26 EST",
+  "zai_window": "off-peak (0.5x)",
+  "zai_offpeak": true,
+  "zai_eligible": true,
+  "thresholds": {
+    "zai_5h_rem_pct": 30,
+    "zai_weekly_rem_pct": 15,
+    "go_free_tier_below_monthly_pct": 15,
+    "go_daily_burn_pct": 3.3
+  },
+  "opencode_go": {
+    "monthly_remaining_pct": 8.0,
+    "daily_burn_pct": 7.514328723583001,
+    "sustainable_pct_day": 0.42651371159609663,
+    "sustainable_usd_day": 0.4265137115960967,
+    "free_tier": true,
+    "throttled": true,
+    "interactive_model": "opendesign/deepseek-v4.1-flash-eco"
+  },
+  "opendesign": {
+    "model": "opendesign/deepseek-v4.1-flash-eco",
+    "role": "Primary swarm / ds-1214",
+    "monthly_plan_usd": 290.0,
+    "eco_pool_7d_usd": 74.0,
+    "no_5h_rolling_cap": true,
+    "concurrency": 20,
+    "top_credits_monthly_usd": 20.0,
+    "top_credits_window_free": true,
+    "top_credits_separate_wallet": true,
+    "cost_first_month_usd": 16.0,
+    "cost_first_month_cad_billed": 23.99,
+    "cost_regular_usd": 20.0,
+    "cost_regular_cad_billed": 29.99,
+    "spend_7d_usd": 17.423581,
+    "pool_7d_usd": 74.0,
+    "spend_source": "local opencode.db (rolling 7d)",
+    "manual_check": true,
+    "recommended": true,
+    "reason": "throttled"
+  },
+  "kimi_bench": {
+    "primary_model": "opencode-go/minimax-m4",
+    "model": "opencode-go/kimi-k3.1-pro",
+    "rates_usd_per_million": {
+      "input": 2.0,
+      "cache_read": 0.2,
+      "output": 10.0,
+      "cache_write": 2.0
+    },
+    "deepseek_flash_rates_usd_per_million": {
+      "input": 0.15,
+      "cache_read": 0.003,
+      "output": 0.6,
+      "cache_write": 0.15
+    },
+    "fx": {
+      "usd_cad": 1.4425,
+      "hst": 0.13
+    },
+    "quota_remaining_pct": {
+      "5h": 100.0,
+      "7d": 52.0,
+      "30d": 8.0
+    },
+    "sessions": [
+      {
+        "label": "15-turn slice",
+        "end_context_tokens": 58000,
+        "cost_usd": 0.29
+      },
+      {
+        "label": "25-turn interactive",
+        "end_context_tokens": 84000,
+        "cost_usd": 0.53
+      },
+      {
+        "label": "50-turn marathon",
+        "end_context_tokens": 149000,
+        "cost_usd": 1.36
+      }
+    ],
+    "plans": {
+      "go": {
+        "name": "Go",
+        "monthly_usd": 10.0,
+        "cad_monthly": 16.3,
+        "monthly_pool_usd": 60.0,
+        "weekly_pool_usd": 30.0,
+        "five_hour_pool_usd": 12.0,
+        "daily_ceiling_usd": 2.0,
+        "monthly_requests": 588,
+        "weekly_requests": 294,
+        "five_hour_requests": 158,
+        "upgrade_cad": null,
+        "windows": {
+          "5h": {
+            "pool_usd": 12.0,
+            "remaining_pct": 100.0,
+            "remaining_usd": 12.0,
+            "token_headroom_m": 32.122,
+            "remaining_requests": 158,
+            "sessions": {
+              "15-turn slice": 41,
+              "25-turn interactive": 22,
+              "50-turn marathon": 8
+            }
+          },
+          "7d": {
+            "pool_usd": 30.0,
+            "remaining_pct": 52.0,
+            "remaining_usd": 15.6,
+            "token_headroom_m": 41.759,
+            "remaining_requests": null,
+            "sessions": {
+              "15-turn slice": 53,
+              "25-turn interactive": 29,
+              "50-turn marathon": 11
+            }
+          },
+          "30d": {
+            "pool_usd": 60.0,
+            "remaining_pct": 8.0,
+            "remaining_usd": 4.8,
+            "token_headroom_m": 12.849,
+            "remaining_requests": null,
+            "sessions": {
+              "15-turn slice": 16,
+              "25-turn interactive": 9,
+              "50-turn marathon": 3
+            }
+          }
+        },
+        "replay": {
+          "copies_per_month_100pct_kimi": 0.11,
+          "copies_per_month_hybrid": 0.54,
+          "usable_m_tokens_per_cad_kimi": 9.85,
+          "usable_m_tokens_per_cad_hybrid": 50.57
+        }
+      },
+      "go_plus": {
+        "name": "Go Plus",
+        "monthly_usd": 40.0,
+        "cad_monthly": 65.2,
+        "monthly_pool_usd": 120.0,
+        "weekly_pool_usd": 60.0,
+        "five_hour_pool_usd": 24.0,
+        "daily_ceiling_usd": 4.0,
+        "monthly_requests": 1180,
+        "weekly_requests": 590,
+        "five_hour_requests": 318,
+        "upgrade_cad": 48.9,
+        "windows": {
+          "5h": {
+            "pool_usd": 24.0,
+            "remaining_pct": 100.0,
+            "remaining_usd": 24.0,
+            "token_headroom_m": 64.245,
+            "remaining_requests": 318,
+            "sessions": {
+              "15-turn slice": 82,
+              "25-turn interactive": 45,
+              "50-turn marathon": 17
+            }
+          },
+          "7d": {
+            "pool_usd": 60.0,
+            "remaining_pct": 52.0,
+            "remaining_usd": 31.2,
+            "token_headroom_m": 83.518,
+            "remaining_requests": null,
+            "sessions": {
+              "15-turn slice": 107,
+              "25-turn interactive": 58,
+              "50-turn marathon": 22
+            }
+          },
+          "30d": {
+            "pool_usd": 120.0,
+            "remaining_pct": 8.0,
+            "remaining_usd": 9.6,
+            "token_headroom_m": 25.698,
+            "remaining_requests": null,
+            "sessions": {
+              "15-turn slice": 33,
+              "25-turn interactive": 18,
+              "50-turn marathon": 7
+            }
+          }
+        },
+        "replay": {
+          "copies_per_month_100pct_kimi": 0.21,
+          "copies_per_month_hybrid": 1.08,
+          "usable_m_tokens_per_cad_kimi": 4.93,
+          "usable_m_tokens_per_cad_hybrid": 25.28
+        }
+      }
+    },
+    "minimax": {
+      "model": "opencode-go/minimax-m4",
+      "rates_usd_per_million": {
+        "input": 0.8,
+        "cache_read": 0.05,
+        "output": 3.1,
+        "cache_write": 0.8
+      },
+      "sessions": [
+        {
+          "label": "15-turn slice",
+          "end_context_tokens": 58000,
+          "cost_usd": 0.08
+        },
+        {
+          "label": "25-turn interactive",
+          "end_context_tokens": 84000,
+          "cost_usd": 0.15
+        },
+        {
+          "label": "50-turn marathon",
+          "end_context_tokens": 149000,
+          "cost_usd": 0.39
+        }
+      ],
+      "plans": {
+        "go": {
+          "name": "Go",
+          "monthly_usd": 10.0,
+          "cad_monthly": 16.3,
+          "monthly_pool_usd": 15.0,
+          "weekly_pool_usd": 7.5,
+          "five_hour_pool_usd": 3.0,
+          "daily_ceiling_usd": 0.5,
+          "monthly_requests": 3950,
+          "weekly_requests": 1975,
+          "five_hour_requests": 790,
+          "upgrade_cad": null,
+          "windows": {
+            "5h": {
+              "pool_usd": 3.0,
+              "remaining_pct": 100.0,
+              "remaining_usd": 3.0,
+              "token_headroom_m": 26.716,
+              "remaining_requests": 790,
+              "sessions": {
+                "15-turn slice": 37,
+                "25-turn interactive": 20,
+                "50-turn marathon": 7
+              }
+            },
+            "7d": {
+              "pool_usd": 7.5,
+              "remaining_pct": 52.0,
+              "remaining_usd": 3.9,
+              "token_headroom_m": 34.73,
+              "remaining_requests": null,
+              "sessions": {
+                "15-turn slice": 48,
+                "25-turn interactive": 26,
+                "50-turn marathon": 9
+              }
+            },
+            "30d": {
+              "pool_usd": 15.0,
+              "remaining_pct": 8.0,
+              "remaining_usd": 1.2,
+              "token_headroom_m": 10.686,
+              "remaining_requests": null,
+              "sessions": {
+                "15-turn slice": 14,
+                "25-turn interactive": 8,
+                "50-turn marathon": 3
+              }
+            }
+          },
+          "replay": {
+            "copies_per_month_100pct_minimax": 0.09,
+            "copies_per_month_hybrid": 0.14,
+            "usable_m_tokens_per_cad_minimax": 8.2,
+            "usable_m_tokens_per_cad_hybrid": 12.64
+          }
+        },
+        "go_plus": {
+          "name": "Go Plus",
+          "monthly_usd": 40.0,
+          "cad_monthly": 65.2,
+          "monthly_pool_usd": 60.0,
+          "weekly_pool_usd": 30.0,
+          "five_hour_pool_usd": 12.0,
+          "daily_ceiling_usd": 2.0,
+          "monthly_requests": 15800,
+          "weekly_requests": 7900,
+          "five_hour_requests": 3160,
+          "upgrade_cad": 48.9,
+          "windows": {
+            "5h": {
+              "pool_usd": 12.0,
+              "remaining_pct": 100.0,
+              "remaining_usd": 12.0,
+              "token_headroom_m": 106.863,
+              "remaining_requests": 3160,
+              "sessions": {
+                "15-turn slice": 149,
+                "25-turn interactive": 80,
+                "50-turn marathon": 30
+              }
+            },
+            "7d": {
+              "pool_usd": 30.0,
+              "remaining_pct": 52.0,
+              "remaining_usd": 15.6,
+              "token_headroom_m": 138.922,
+              "remaining_requests": null,
+              "sessions": {
+                "15-turn slice": 194,
+                "25-turn interactive": 104,
+                "50-turn marathon": 39
+              }
+            },
+            "30d": {
+              "pool_usd": 60.0,
+              "remaining_pct": 8.0,
+              "remaining_usd": 4.8,
+              "token_headroom_m": 42.745,
+              "remaining_requests": null,
+              "sessions": {
+                "15-turn slice": 59,
+                "25-turn interactive": 32,
+                "50-turn marathon": 12
+              }
+            }
+          },
+          "replay": {
+            "copies_per_month_100pct_minimax": 0.35,
+            "copies_per_month_hybrid": 0.54,
+            "usable_m_tokens_per_cad_minimax": 8.2,
+            "usable_m_tokens_per_cad_hybrid": 12.64
+          }
+        }
+      }
+    },
+    "workload": {
+      "db_path": "/home/kevin/.local/share/opencode/opencode.db",
+      "available": true,
+      "windows": {
+        "24h": {
+          "tokens": {
+            "input": 4217587,
+            "cache_read": 203791232,
+            "cache_write": 0,
+            "output": 791268,
+            "reasoning": 936642
+          },
+          "steps": 2382,
+          "models": {
+            "opencode-go/deepseek-v4.1-flash": 1,
+            "opencode/deepseek-v4.1-flash-free": 32,
+            "opendesign/deepseek-v4.1-flash-eco": 2349
+          },
+          "total_tokens": 209736729,
+          "kimi_cost_usd": 66.47252040000001,
+          "minimax_cost_usd": 18.920152200000004,
+          "deepseek_cost_usd": 2.280757746
+        },
+        "3d": {
+          "tokens": {
+            "input": 66332915,
+            "cache_read": 1440578176,
+            "cache_write": 0,
+            "output": 7220939,
+            "reasoning": 7546473
+          },
+          "steps": 21331,
+          "models": {
+            "opencode-go/deepseek-v4.1-flash": 2237,
+            "opencode/deepseek-v4.1-flash-free": 38,
+            "opendesign/deepseek-v4.1-flash": 281,
+            "opendesign/deepseek-v4.1-flash-eco": 18493,
+            "zai-coding-plan/glm-5.4": 282
+          },
+          "total_tokens": 1521678503,
+          "kimi_cost_usd": 568.4555852000001,
+          "minimax_cost_usd": 170.874218,
+          "deepseek_cost_usd": 23.132118978,
+          "hybrid_cost_usd": 110.76663954400001,
+          "hybrid_modeled": false,
+          "hybrid_day_tokens": 1011711416,
+          "hybrid_night_tokens": 509967087
+        }
+      },
+      "model_spend_24h": {
+        "opencode-go/kimi-k3.1-pro": {
+          "tokens": {
+            "input": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "output": 0,
+            "reasoning": 0
+          },
+          "steps": 0,
+          "db_cost": 0.0,
+          "total_tokens": 0,
+          "cost_usd": 0.0
+        },
+        "opencode-go/minimax-m4": {
+          "tokens": {
+            "input": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "output": 0,
+            "reasoning": 0
+          },
+          "steps": 0,
+          "db_cost": 0.0,
+          "total_tokens": 0,
+          "cost_usd": 0.0
+        }
+      },
+      "kimi_spend": {
+        "tokens": {
+          "input": 494848,
+          "cache_read": 50019840,
+          "cache_write": 0,
+          "output": 58692,
+          "reasoning": 43179
+        },
+        "steps": 208,
+        "db_cost": 0.0,
+        "total_tokens": 50616559,
+        "cost_usd": 12.012374
+      },
+      "error": null
+    },
+    "replay": {
+      "period_days": 3,
+      "blended_rate_kimi_usd_per_m": 0.3736,
+      "blended_rate_minimax_usd_per_m": 0.1123,
+      "blended_rate_hybrid_usd_per_m": 0.0728,
+      "cost_3d_kimi_usd": 568.4556,
+      "cost_3d_minimax_usd": 170.8742,
+      "cost_3d_deepseek_usd": 23.1321,
+      "cost_3d_hybrid_usd": 110.7666,
+      "hybrid_modeled": false,
+      "tokens_3d": 1521678503
+    },
+    "model_spend_24h": {
+      "opencode-go/kimi-k3.1-pro": {
+        "tokens": {
+          "input": 0,
+          "cache_read": 0,
+          "cache_write": 0,
+          "output": 0,
+          "reasoning": 0
+        },
+        "steps": 0,
+        "db_cost": 0.0,
+        "total_tokens": 0,
+        "cost_usd": 0.0
+      },
+      "opencode-go/minimax-m4": {
+        "tokens": {
+          "input": 0,
+          "cache_read": 0,
+          "cache_write": 0,
+          "output": 0,
+          "reasoning": 0
+        },
+        "steps": 0,
+        "db_cost": 0.0,
+        "total_tokens": 0,
+        "cost_usd": 0.0
+      }
+    },
+    "kimi_spend_so_far": {
+      "tokens": {
+        "input": 494848,
+        "cache_read": 50019840,
+        "cache_write": 0,
+        "output": 58692,
+        "reasoning": 43179
+      },
+      "steps": 208,
+      "db_cost": 0.0,
+      "total_tokens": 50616559,
+      "cost_usd": 12.012374
+    },
+    "guardrail": {
+      "triggered": false,
+      "spend_available": true,
+      "thresholds": {
+        "daily_burn_pct": 3.3,
+        "rolling_24h_usd": {
+          "go": 2.0,
+          "go_plus": 4.0
+        },
+        "five_hour_remaining_pct": 25
+      },
+      "rolling_24h_spend_usd": 0.0,
+      "daily_burn_pct": 8.18,
+      "daily_burn_usd_go": 4.91,
+      "daily_burn_usd_go_plus": 9.82,
+      "five_hour_remaining_pct": 100.0,
+      "reasons": [],
+      "switch_to": [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/deepseek-v4.1-flash",
+        "opencode-go/minimax-m4"
+      ],
+      "advice": "Hold opencode-go/kimi-k3.1-pro for bounded escalation"
+    },
+    "minimax_guardrail": {
+      "triggered": false,
+      "spend_available": true,
+      "thresholds": {
+        "daily_burn_pct": 3.3,
+        "rolling_24h_usd": {
+          "go": 0.5,
+          "go_plus": 2.0
+        },
+        "five_hour_remaining_pct": 25
+      },
+      "rolling_24h_spend_usd": 0.0,
+      "daily_burn_pct": 8.18,
+      "daily_burn_usd_go": 1.23,
+      "daily_burn_usd_go_plus": 4.91,
+      "five_hour_remaining_pct": 100.0,
+      "reasons": [],
+      "switch_to": [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode-go/deepseek-v4.1-flash"
+      ],
+      "advice": "Hold oc (opencode-go/minimax-m4, low)"
+    }
+  },
+  "codex": {
+    "model": "gpt-6.3-astra"
+  },
+  "lanes": [
+    {
+      "provider": "claude",
+      "name": "claude",
+      "available": true,
+      "windows": [
+        {
+          "id": "five_hour",
+          "label": "5h",
+          "remaining_pct": 84.0,
+          "resets_in": "in 4h 43m",
+          "resets_in_seconds": 16983,
+          "resets_at": "2026-12-25T00:10:00-05:00",
+          "days_left": 0.19657360591270306,
+          "sustain_pct_day": 427.3208481371797,
+          "sustain_abs_day": null,
+          "unit": null,
+          "burn_multiple": 2.8387,
+          "pool": null,
+          "resets_ts": 1798175400.0,
+          "status": "THROTTLE"
+        },
+        {
+          "id": "seven_day",
+          "label": "7d",
+          "remaining_pct": 95.0,
+          "resets_in": "in 6d 22h",
+          "resets_in_seconds": 599583,
+          "resets_at": "2026-12-31T18:00:00-05:00",
+          "days_left": 6.939629161468258,
+          "sustain_pct_day": 13.689492304211294,
+          "sustain_abs_day": null,
+          "unit": null,
+          "burn_multiple": 5.7992,
+          "pool": null,
+          "resets_ts": 1798758000.0,
+          "status": "ON PACE"
+        }
+      ],
+      "status": "THROTTLE",
+      "exhausted_before_reset": false
+    },
+    {
+      "provider": "zai",
+      "name": "z.ai",
+      "available": true,
+      "windows": [
+        {
+          "id": "five_hour",
+          "label": "5h",
+          "remaining_pct": 100.0,
+          "resets_in": "\u2014",
+          "resets_in_seconds": null,
+          "resets_at": null,
+          "days_left": null,
+          "sustain_pct_day": null,
+          "sustain_abs_day": null,
+          "unit": "cr",
+          "burn_multiple": null,
+          "pool": 2000.0,
+          "resets_ts": null,
+          "status": "ON PACE"
+        },
+        {
+          "id": "weekly",
+          "label": "7d",
+          "remaining_pct": 59.0,
+          "resets_in": "in 2d 20h",
+          "resets_in_seconds": 246799,
+          "resets_at": "2026-12-27T16:00:15.983000-05:00",
+          "days_left": 2.856480816561315,
+          "sustain_pct_day": 20.654786007288962,
+          "sustain_abs_day": 2065.4786007288963,
+          "unit": "cr",
+          "burn_multiple": 0.6927,
+          "pool": 10000.0,
+          "resets_ts": 1798405215.983,
+          "status": "USE NOW (EXPIRING)"
+        }
+      ],
+      "status": "USE NOW (EXPIRING)",
+      "exhausted_before_reset": false
+    },
+    {
+      "provider": "opencode-go",
+      "name": "oc",
+      "available": true,
+      "windows": [
+        {
+          "id": "rolling",
+          "label": "5h",
+          "remaining_pct": 100.0,
+          "resets_in": "in 4h 59m",
+          "resets_in_seconds": 17997,
+          "resets_at": "2026-12-25T00:26:53.805000-05:00",
+          "days_left": 0.20830746008014236,
+          "sustain_pct_day": 480.05961937957903,
+          "sustain_abs_day": 96.0119238759158,
+          "unit": "$",
+          "burn_multiple": 0,
+          "pool": 20.0,
+          "resets_ts": 1798176413.805,
+          "status": "ON PACE",
+          "pace_source": "1214"
+        },
+        {
+          "id": "weekly",
+          "label": "7d",
+          "remaining_pct": 52.0,
+          "resets_in": "in 2d 23h",
+          "resets_in_seconds": 257583,
+          "resets_at": "2026-12-27T19:00:00-05:00",
+          "days_left": 2.9812958281349253,
+          "sustain_pct_day": 17.44207988662795,
+          "sustain_abs_day": 8.721039943313976,
+          "unit": "$",
+          "burn_multiple": 0.8361,
+          "pool": 50.0,
+          "resets_ts": 1798416000.0,
+          "status": "USE NOW (EXPIRING)",
+          "pace_source": "quota"
+        },
+        {
+          "id": "monthly",
+          "label": "30d",
+          "remaining_pct": 8.0,
+          "resets_in": "in 18d 18h",
+          "resets_in_seconds": 1620580,
+          "resets_at": "2027-01-12T13:36:37-05:00",
+          "days_left": 18.756724068875666,
+          "sustain_pct_day": 0.42651371159609663,
+          "sustain_abs_day": 0.4265137115960967,
+          "unit": "$",
+          "burn_multiple": 2.3294,
+          "pool": 100.0,
+          "resets_ts": 1799778997.0,
+          "status": "THROTTLE",
+          "pace_source": "quota"
+        }
+      ],
+      "status": "THROTTLE",
+      "exhausted_before_reset": false
+    },
+    {
+      "provider": "opendesign",
+      "name": "od",
+      "available": true,
+      "windows": [
+        {
+          "id": "rolling_7d",
+          "label": "7d",
+          "remaining_pct": 76.45462,
+          "resets_in": "in 3d 0h",
+          "resets_in_seconds": 261252,
+          "resets_at": "2026-12-27T20:01:08.170000-05:00",
+          "days_left": 7.0,
+          "sustain_pct_day": 10.922089,
+          "sustain_abs_day": 8.082346,
+          "unit": "$",
+          "burn_multiple": 0.3079654263731324,
+          "pool": 74.0,
+          "resets_ts": null,
+          "status": "SURPLUS",
+          "pace_source": "local-opendesign",
+          "local_spend_usd": 17.423581,
+          "manual_check": true
+        }
+      ],
+      "status": "SURPLUS",
+      "local_spend": {
+        "available": true,
+        "spend_7d_usd": 17.423581,
+        "pool_7d_usd": 74.0,
+        "events": 21217,
+        "manual_check": true
+      }
+    },
+    {
+      "provider": "codex",
+      "name": "codex",
+      "available": true,
+      "windows": [
+        {
+          "id": "five_hour",
+          "label": "5h",
+          "remaining_pct": 59.0,
+          "resets_in": "in 1h 33m",
+          "resets_in_seconds": 5602,
+          "resets_at": "2026-12-24T21:00:19-05:00",
+          "days_left": 0.06484906887566602,
+          "sustain_pct_day": 909.8048903850827,
+          "sustain_abs_day": null,
+          "unit": null,
+          "burn_multiple": 0.5954,
+          "pool": null,
+          "resets_ts": 1798164019.0,
+          "status": "SURPLUS"
+        },
+        {
+          "id": "weekly",
+          "label": "7d",
+          "remaining_pct": 80.0,
+          "resets_in": "in 4d 0h",
+          "resets_in_seconds": 349117,
+          "resets_at": "2026-12-28T20:25:34-05:00",
+          "days_left": 4.040717124431222,
+          "sustain_pct_day": 19.79846585060342,
+          "sustain_abs_day": null,
+          "unit": null,
+          "burn_multiple": 0.4731,
+          "pool": null,
+          "resets_ts": 1798507534.0,
+          "status": "SURPLUS"
+        }
+      ],
+      "status": "SURPLUS",
+      "exhausted_before_reset": false
+    },
+    {
+      "provider": "agy",
+      "name": "agy",
+      "available": true,
+      "windows": [
+        {
+          "id": "gemini_weekly",
+          "label": "Gemini 7d",
+          "remaining_pct": 100.0,
+          "resets_in": "in 2d 21h",
+          "resets_in_seconds": 250791,
+          "resets_at": "2026-12-27T17:06:48-05:00",
+          "days_left": 2.9026847170238144,
+          "sustain_pct_day": 34.45086523297376,
+          "sustain_abs_day": null,
+          "unit": null,
+          "burn_multiple": 0,
+          "pool": null,
+          "resets_ts": 1798409208.0,
+          "status": "USE NOW (EXPIRING)"
+        }
+      ],
+      "status": "USE NOW (EXPIRING)",
+      "exhausted_before_reset": false
+    }
+  ],
+  "zen_free": {
+    "text": "opencode/deepseek-v4.1-flash-free",
+    "vision": "opencode/nemotron-3.5-super-vl-free",
+    "cost": "$0",
+    "limits": {
+      "context": 200000,
+      "output": 32000,
+      "rate_limit": null,
+      "promo": "limited-time promo; daily free quota resets when the service retry window ends; no published rate cap"
+    },
+    "quota": {
+      "steps_24h": 29,
+      "tokens_24h": 2586291,
+      "hits_24h": 0,
+      "exhausted": false,
+      "checked": true,
+      "track": "ON_TRACK",
+      "limit_estimate": {
+        "tokens_24h": 12578186,
+        "steps_24h": 207
+      },
+      "buffer_tokens_30m": 0,
+      "buffer_steps_30m": 0,
+      "buffer_reached": false,
+      "buffer_until": null,
+      "buffer_until_iso": null,
+      "reason": "later successful free Flash message cleared earlier quota error",
+      "remaining_tokens": 9991895,
+      "remaining_steps": 178,
+      "last_hit_iso": "2026-12-20T23:41:27.782000+00:00"
+    }
+  },
+  "free_flash": {
+    "enabled": true,
+    "reason": "free Flash catalog entry is zero-cost",
+    "limits": {
+      "context": 200000,
+      "output": 32000,
+      "rate_limit": null,
+      "promo": "limited-time promo; daily free quota resets when the service retry window ends; no published rate cap"
+    },
+    "source": "cache",
+    "quota": {
+      "steps_24h": 29,
+      "tokens_24h": 2586291,
+      "hits_24h": 0,
+      "exhausted": false,
+      "checked": true,
+      "track": "ON_TRACK",
+      "limit_estimate": {
+        "tokens_24h": 12578186,
+        "steps_24h": 207
+      },
+      "buffer_tokens_30m": 0,
+      "buffer_steps_30m": 0,
+      "buffer_reached": false,
+      "buffer_until": null,
+      "buffer_until_iso": null,
+      "reason": "later successful free Flash message cleared earlier quota error",
+      "remaining_tokens": 9991895,
+      "remaining_steps": 178,
+      "last_hit_iso": "2026-12-20T23:41:27.782000+00:00"
+    }
+  },
+  "free_pool": {
+    "status": "FREE",
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "track": "ON_TRACK",
+    "limit_estimate": {
+      "tokens_24h": 12578186,
+      "steps_24h": 207
+    },
+    "remaining_tokens": 9991895,
+    "remaining_steps": 178,
+    "buffer_tokens_30m": 0,
+    "buffer_steps_30m": 0,
+    "buffer_reached": false,
+    "until_iso": null,
+    "resets_in": null,
+    "steps_24h": 29,
+    "tokens_24h": 2586291,
+    "hits_24h": 0,
+    "checked": true,
+    "last_hit_iso": "2026-12-20T23:41:27.782000+00:00",
+    "reason": "free Flash catalog entry is zero-cost"
+  },
+  "roles": {
+    "primary_swarm": {
+      "model": "opendesign/deepseek-v4.1-flash-eco",
+      "role": "Primary swarm / ds-1214",
+      "command": "opencode --model opendesign/deepseek-v4.1-flash-eco",
+      "recommended": true,
+      "reason": "throttled"
+    },
+    "editor": {
+      "model": "opendesign/deepseek-v4.1-flash-eco",
+      "abbr": "oc",
+      "command": "opencode --model opendesign/deepseek-v4.1-flash-eco"
+    },
+    "planning": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "command": "claude --model sonnet --effort low -p (or glm-5.4 high single-shot)"
+    },
+    "vision": {
+      "model": "zai-coding-plan/glm-5.4",
+      "command": "opencode run --model zai-coding-plan/glm-5.4 --variant low"
+    },
+    "overflow": {
+      "model": "opendesign/deepseek-v4.1-flash-eco",
+      "command": "opencode --model opendesign/deepseek-v4.1-flash-eco"
+    }
+  },
+  "recommendations": {
+    "editor_quick_coding": {
+      "abbr": "oc",
+      "model": "opendesign/deepseek-v4.1-flash-eco"
+    },
+    "feature_slice": {
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "note": "<=15 turns, <50k ctx; Z.ai only off-peak with 5h>30% and weekly>15%"
+    },
+    "vision": {
+      "model": "zai-coding-plan/glm-5.4",
+      "note": "never opencode-go/gemini-4-argon for resumes"
+    },
+    "architecture": {
+      "model": "claude --model sonnet --effort low -p (or glm-5.4 high single-shot)"
+    },
+    "firstmate": {
+      "text_model": "opencode/deepseek-v4.1-flash-free",
+      "vision_model": "zai-coding-plan/glm-5.4",
+      "text_command": "opencode/deepseek-v4.1-flash-free"
+    },
+    "primary_swarm": {
+      "model": "opendesign/deepseek-v4.1-flash-eco",
+      "recommended_model": "opendesign/deepseek-v4.1-flash-eco",
+      "role": "Primary swarm / ds-1214",
+      "recommended": true,
+      "reason": "throttled",
+      "note": "Use opendesign/deepseek-v4.1-flash-eco when oc is throttled or below 20% 30d remaining"
+    },
+    "opendesign_go_plus": {
+      "model": "opendesign/deepseek-v4.1-flash-eco",
+      "recommended": true,
+      "reason": "throttled"
+    }
+  },
+  "warnings": [
+    {
+      "text": "THROTTLE claude"
+    },
+    {
+      "text": "THROTTLE oc"
+    }
+  ]
+}

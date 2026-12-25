@@ -1,0 +1,5 @@
+/// Reads one line of claude output.
+/// The card `parse-claude` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn claude_line(s: str) -> Vec<Out> { [] }

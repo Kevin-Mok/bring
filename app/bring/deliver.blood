@@ -1,0 +1,9 @@
+/// Merges and pushes approved work.
+/// The card `deliver` in plans/bring.md holds the full contract.
+namespace bring
+
+/// Called when a task becomes ready. Returns the pull request link, or an empty string for `Local`.
+pub fn propose(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } { "" }
+
+/// Called when the owner approves. Returns one line saying what happened.
+pub fn deliver(p: bringcore.Project, t: bringcore.Task, tree: str) -> str needs { std.sys.Process } fails { bringcore.Refused } { "" }

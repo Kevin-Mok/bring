@@ -1,0 +1,10 @@
+/// Runs one agent turn and streams what it prints.
+/// The card `runner` in plans/bring.md holds the full contract.
+namespace bring
+
+/// One line from turn `id`.
+@derive(Eq, Show)
+pub struct Said { id: str, out: bringcore.Out }
+
+/// Runs `cmd` until it exits or `stop` is set. Sends each result to `to`. Always ends with `Done` or `Failed`.
+pub fn run_turn(id: str, lane: bringcore.Lane, cmd: std.sys.Command, stop: std.sync.Atomic<bool>, to: std.sync.Channel<Said>) needs { std.sys.Process, std.sys.Clock } { () }

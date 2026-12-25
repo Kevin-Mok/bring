@@ -1,0 +1,13 @@
+/// The commands.
+/// The card `commands` in plans/bring.md holds the full contract.
+namespace bring
+
+/// `Down` means nothing is listening. `Said` holds the daemon's answer to a refused call.
+@derive(Eq, Show)
+pub enum CallError { Down, Said { status: u16, why: str } }
+
+/// Calls the daemon and returns the JSON reply. A body makes it a POST. The terminal UI uses this too.
+pub fn call_daemon(base: str, token: str, path: str, body: Option<str>) -> str needs { http.Client } fails { CallError } { "" }
+
+/// Runs one command. Returns the exit code, standard output and standard error.
+pub fn run_command(args: Vec<str>, base: str, token: str, color: bool) -> (u8, str, str) needs { http.Client, std.sys.Clock } { (1, "", "") }

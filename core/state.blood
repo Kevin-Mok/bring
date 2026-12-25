@@ -1,0 +1,9 @@
+/// Folds events into the current state.
+/// The card `state-fold` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn apply(mut s: State, e: Event) { () }
+
+pub fn replay(es: Vec<Event>) -> State { State {} }
+
+pub fn brief(s: State, chat: str) -> str { "" }

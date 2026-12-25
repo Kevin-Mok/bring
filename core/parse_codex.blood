@@ -1,0 +1,5 @@
+/// Reads one line of codex output.
+/// The card `parse-codex` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn codex_line(s: str) -> Vec<Out> { [] }

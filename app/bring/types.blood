@@ -1,0 +1,44 @@
+/// What the daemon, the API, the commands and the screens share. Only the orchestrator edits this file.
+namespace bring
+
+/// A request to the daemon.
+@derive(Eq, Show)
+pub enum Cmd {
+    NewChat { project: str, text: str }
+    Title { chat: str, title: str }
+    Archive { chat: str, on: bool }
+    Note { text: str }
+    Say { chat: str, text: str }
+    AddTask { chat: str, project: str, title: str, brief: str, check: str }
+    Stop { task: str }
+    SetBrain { chat: str, lane: bringcore.Lane }
+    Approve { task: str }
+    Pause { on: bool }
+}
+
+/// The body of `GET /v1/state`.
+@derive(Show, std.Json)
+pub struct Snapshot { state: bringcore.State = bringcore.State {}, lanes: Vec<bringcore.LaneQuota> = [], projects: Vec<bringcore.Project> = [] }
+
+/// Why the daemon said no: `NotFound` answers 404, `Invalid` answers 422.
+@derive(Eq, Show)
+pub enum CmdError { NotFound { what: str }, Invalid { why: str } }
+
+/// The daemon as the API sees it. `daemon-loop` implements it; tests use a fake.
+pub shareable service Core {
+    /// Returns the new chat or task ID, or an empty string.
+    fn send(c: Cmd) -> str fails { CmdError }
+    fn snapshot() -> Snapshot
+    /// Events with `seq > n`, at most 500.
+    fn since(n: u64) -> Vec<bringcore.Event>
+}
+
+/// What a screen part asks the app to do.
+@derive(Eq, Show)
+pub enum Msg {
+    Open { chat: str }
+    Send { cmd: Cmd }
+    Loaded { json: str }
+    Lost { why: str }
+    Tick
+}

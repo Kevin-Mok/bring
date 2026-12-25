@@ -1,0 +1,5 @@
+/// Builds the sandboxed command for one agent turn.
+/// The card `launch-line` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command { std.sys.command("true") }

@@ -1,0 +1,12 @@
+/// The list of chats and tasks.
+/// The card `tui-sidebar` in plans/bring.md holds the full contract.
+namespace bring
+
+/// Selection is kept by ID, so new activity never moves it.
+@derive(Eq, Show)
+pub struct Sidebar { selected: str = "", search: str = "", searching: bool = false, archived: bool = false }
+
+pub fn sidebar_draw(w: Sidebar, snap: Snapshot, focused: bool, now_ms: i64, mut v: tui.View<Msg>) { () }
+
+/// Handles a key and returns what the app must do. Moving the selection returns nothing.
+pub fn sidebar_key(mut w: Sidebar, snap: Snapshot, ev: terminal.Event) -> Option<Msg> { .None }

@@ -1,0 +1,5 @@
+/// Reads one line of agy output.
+/// The card `parse-agy` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn agy_line(s: str) -> Vec<Out> { [] }

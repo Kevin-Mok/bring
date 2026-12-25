@@ -1,0 +1,7 @@
+/// Picks the lane for a job.
+/// The card `lane-pick` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn pick(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> Option<Brain> { .None }
+
+pub fn free_slots(q: Vec<LaneQuota>, running: Vec<Lane>, outside_od: u64, load1: f64, quota_age_ms: i64) -> u64 { 0 }

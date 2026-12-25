@@ -1,0 +1,89 @@
+/// The shared contract. Only the orchestrator edits this file.
+namespace bringcore
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Lane { Od, Codex, Zai, Free, Claude, Agy, Go }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Status { UseNow, Surplus, OnPace, Throttle, Unknown }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TaskState { Queued, Running, Checking, Ready, Failed, Stopped, Merged }
+
+/// Whether finished work waits for the owner.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Merge { Ask, Auto }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode { Local, Pr }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind {
+    ChatMade, ChatTitled, ChatArchived, ChatRestored, NoteAdded
+    UserSaid, AgentText, AgentTool, SessionSet, Usage, TurnDone, TurnFailed, BrainSet
+    TaskAdded, TaskStarted, TaskPassed, TaskFailed, TaskStopped, TaskMerged
+    Paused, Resumed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Brain { lane: Lane, model: str, effort: str = "" }
+
+/// One line of the log. `ChatMade.text` is the project. `TaskAdded.text` is a `Task` as JSON.
+/// `BrainSet.text` is a `Brain` as JSON. `Usage.text` is the context token count.
+/// `TaskStarted.text` is a `Brain` as JSON. `TaskPassed.text` is the diff summary. `TaskFailed.text` is the reason.
+@derive(Eq, Show, std.Json)
+pub struct Event { seq: u64, at_ms: i64, kind: Kind, chat: str = "", task: str = "", text: str = "" }
+
+@derive(Eq, Show, std.Json)
+pub struct Task {
+    id: str
+    chat: str
+    project: str
+    title: str
+    brief: str
+    check: str
+    state: TaskState = .Queued
+    lane: Option<Lane> = .None
+    tries: u64 = 0
+    started_ms: i64 = 0
+    /// The diff summary when ready, or the reason when failed.
+    note: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Chat {
+    id: str
+    title: str = ""
+    /// Empty means all projects.
+    project: str = ""
+    archived: bool = false
+    last_ms: i64 = 0
+    brain: Brain
+    /// The agent's own session ID. Empty means the next turn starts a new one.
+    session: str = ""
+    context_tokens: u64 = 0
+    busy: bool = false
+    unread: u64 = 0
+    turns: Vec<Event> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Project { name: str, path: str, mode: Mode = .Local, merge: Merge = .Ask, autopilot: bool = false }
+
+@derive(Eq, Show, std.Json)
+pub struct State { seq: u64 = 0, paused: bool = false, notes: Vec<str> = [], chats: Vec<Chat> = [], tasks: Vec<Task> = [] }
+
+@derive(Show, std.Json)
+pub struct LaneQuota { lane: Lane, status: Status, five_hour_left: f64 = 0.0, week_left: f64 = 0.0, model: str = "" }
+
+/// One thing an agent printed.
+@derive(Eq, Show)
+pub enum Out { Session(str), Text(str), Tool(str), Usage(u64), Done, Failed(str) }
+
+/// One thing the autopilot wants done.
+@derive(Eq, Show)
+pub enum Act { Launch { task: str, brain: Brain }, AskForWork { slots: u64 }, TimeOut { task: str } }
+
+/// A step that failed for a reason the owner should read.
+@derive(Eq, Show)
+pub struct Refused { why: str }

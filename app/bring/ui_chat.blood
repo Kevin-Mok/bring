@@ -1,0 +1,10 @@
+/// One conversation and its composer.
+/// The card `tui-chat` in plans/bring.md holds the full contract.
+namespace bring
+
+/// `follow` keeps the newest line in view until the user scrolls up.
+pub struct ChatPane { chat: str = "", follow: bool = true, brains: bool = false, input: tui.TextInputState = tui.TextInputState.multiline() }
+
+pub fn chat_draw(w: ChatPane, snap: Snapshot, focused: bool, mut v: tui.View<Msg>) { () }
+
+pub fn chat_key(mut w: ChatPane, snap: Snapshot, ev: terminal.Event) -> Option<Msg> { .None }

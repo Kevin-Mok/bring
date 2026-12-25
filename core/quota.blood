@@ -1,0 +1,5 @@
+/// Reads `quotarev --json`.
+/// The card `quota-read` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn parse(json: str) -> Vec<LaneQuota> fails { std.json.Bad } { [] }

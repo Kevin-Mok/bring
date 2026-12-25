@@ -1,0 +1,14 @@
+/// `bring`: the daemon, the commands and the terminal UI.
+Package {
+    name: "bring"
+    version: "0.1.0"
+    entry: "bring.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bringcore", caps: [.Fs, .Process] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+}

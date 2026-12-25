@@ -1,0 +1,11 @@
+/// Lanes, slots and the inbox.
+/// The card `tui-lanes` in plans/bring.md holds the full contract.
+namespace bring
+
+/// `confirm` holds the task ID whose diff summary is on screen.
+@derive(Eq, Show)
+pub struct Lanes { selected: str = "", confirm: str = "" }
+
+pub fn lanes_draw(w: Lanes, snap: Snapshot, focused: bool, mut v: tui.View<Msg>) { () }
+
+pub fn lanes_key(mut w: Lanes, snap: Snapshot, ev: terminal.Event) -> Option<Msg> { .None }

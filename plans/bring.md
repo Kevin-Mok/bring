@@ -98,7 +98,7 @@ The letter is the chat's project; `*` means all projects. Below 100 columns the 
 | `zai` | `zai-coding-plan/glm-5.4`, variant `low` | 1 | Only when `zai_eligible` |
 | `free` | `opencode/deepseek-v4.1-flash-free` | 2 | Only when `free_pool.status` is `FREE` |
 | `claude` | `sonnet`, effort `low` | 1 | Chats come first |
-| `agy` | `gemini-helium-low` | 1 | - |
+| `agy` | `gemini-helium-low` | 0 | Its login lives in the desktop keyring, which the sandbox hides on purpose. Never picked in this version |
 | `go` | `opencode-go/deepseek-v4.1-flash` | 1 | Last resort |
 
 No launch when 1-minute load is above 12, when quota data is older than 10 minutes, or while paused. At most 5 workers when any is not `od`.
@@ -114,6 +114,8 @@ No launch when 1-minute load is above 12, when quota data is older than 10 minut
 | An agent approves its own merge | Two tokens. The one that can approve is hidden from the sandbox |
 | An agent moves `main` through the shared `.git` | The daemon compares `main` before and after. If it moved, the task fails and goes to the inbox |
 | A web page calls the daemon | Loopback only, and every request needs a token |
+| An agent uses Docker to write anywhere (this account is in the `docker` group) | The Docker and libvirt sockets are covered |
+| An agent edits its harness settings so a hook runs outside the sandbox | Settings, hooks, plugins and skills are read-only |
 | Runaway usage | Slots above, 45 minutes per task, `p` pauses everything |
 
 The sandbox does not block the network, so an agent can still send project text to its own provider, as it does today.
@@ -184,6 +186,8 @@ JSON field names match the Blood names. An empty `project` on a chat means all p
 
 ## Cards
 
+**The committed stubs are the contract.** `core/types.blood`, `app/bring/types.blood` and the signatures in your stub file win over any wording below. Helpers you add are `priv` and start with your file's name, because all files in a folder share one namespace.
+
 Rules: edit only the listed file and its `_tests.blood`. Write the tests first and see them fail against the stub. Done-check is `scripts/check FILE MIN`, expecting `PASS`. Report status, files, commands with exit codes, risks. Workers never push.
 
 ### Swarm order (Kevin: "zerg 10 eco")
@@ -216,9 +220,27 @@ Bootstrap commits every signature first, so cards build against stubs instead of
 
 **`parse-agy`** `core/parse_agy.blood`, min 5. See "All parsers".
 
-*All parsers:* `line(s: str) -> Vec<Out>`. Never fails: text that is not JSON, or an unknown event type, gives an empty list. A tool call becomes one short line such as `edit src/main.rs`. Tests use the recorded fixture, the failed run, a half line and an unknown type. Commit `feat(core): parse NAME output`.
+*All parsers:* one function, `NAME_line(s: str) -> Vec<Out>`. Never fails: text that is not JSON, or an unknown event type, gives an empty list.
 
-**`launch-line`** `core/launch.blood`, min 9. `command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command`. Builds `bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run/user`, hides `~/.ssh`, `~/.config/gh` and `~/.local/state/bring/owner`, unsets `SSH_AUTH_SOCK`, and binds the harness's own state read-write. `cwd` and `git_dir` are writable only when `worker`. The prompt goes in as one argument, never through a shell. Then the harness: `claude -p --output-format stream-json --verbose`, `codex exec --json`, `opencode run --standalone --archived --auto --format json`, or `agy-runner --output-format stream-json`, with model, effort and resume flags. Tests: every lane; resume and fresh; a prompt with quotes and a leading dash; a chat gets no writable project path. Commit `feat(core): build sandboxed launch commands`.
+| Parser | Session | Text and tools | Usage | Done / Failed |
+|---|---|---|---|---|
+| claude | `system`/`init` `.session_id` | `assistant` `.message.content[]`: `text`, `tool_use` | `assistant` `.message.usage`: input + cache_read + cache_creation, skipped when 0 | `result`: `is_error` false or true (`.result`) |
+| codex | `thread.started` `.thread_id` | `item.completed`: `agent_message`; `command_execution` as the tool. Ignore `item.type` `error` (warnings) and `tool_call` | `turn.completed` `.usage.input_tokens` | `turn.completed` / `turn.failed` `.error.message`. Ignore the bare `error` line, which repeats it |
+| opencode | `step_start` `.sessionID` | `text` `.part.text`; `tool_use` `.part.tool` + input | `step_finish` tokens: input + cache.read + cache.write | `step_finish` with `reason` `stop` / `error` `.error.message` |
+| agy | none | **Prints plain text, not JSON:** every non-blank line is `Text`. No tools | none | none; the runner uses the exit code |
+
+ A tool call becomes one short line such as `edit src/main.rs`. Tests use the recorded fixture, the failed run, a half line and an unknown type. Commit `feat(core): parse NAME output`.
+
+**`launch-line`** `core/launch.blood`, min 9. `command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command`. Builds `bwrap --die-with-parent --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run/user`, hides `~/.ssh`, `~/.config/gh` and `~/.local/state/bring/owner`, unsets `SSH_AUTH_SOCK`, covers `/run/docker.sock` and `/run/libvirt` (`--ro-bind-try /dev/null /run/docker.sock`, `--tmpfs /run/libvirt` only if it exists), and binds the harness's own state read-write. After those, bind these back read-only, so an agent cannot change its own settings: `~/.claude/{settings.json,CLAUDE.md,plugins,skills}`, `~/.codex/{config.toml,hooks.json,skills}` (`--ro-bind-try`). `cwd` and `git_dir` are writable only when `worker`. The prompt goes in as one argument, never through a shell. Then the harness: `claude -p --output-format stream-json --verbose`, `codex exec --json`, `opencode run --standalone --archived --auto --format json`, or `agy-runner --output-format stream-json`, with these flags, all checked on this machine:
+
+| Lane | Model and effort | Unattended | Resume | Writable state |
+|---|---|---|---|---|
+| Claude | `--model M --effort E` | `--permission-mode bypassPermissions` | `--resume ID` | `~/.claude`, `~/.claude.json` |
+| Codex | `-m M` | `--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` | `codex exec resume --json [flags] ID PROMPT` | `~/.codex` |
+| Od, Zai, Free, Go | `-m M`, or `-m M#E` when effort is set | `--auto` | `--session ID` | `~/.local/share/opencode`, `~/.local/state/opencode` |
+| Agy | `--model M` | `--no-fallback` | none: the session is ignored | `~/.gemini` |
+
+Every lane also gets `~/.cache`. Put `--` before the prompt when the prompt starts with a dash. Tests: every lane; resume and fresh; a prompt with quotes and a leading dash; a chat gets no writable project path; the Docker socket is covered; settings are bound read-only after the writable state. Commit `feat(core): build sandboxed launch commands`.
 
 **`autopilot-step`** `core/autopilot.blood`, min 9. `next(s: State, q: Vec<LaneQuota>, outside_od: u64, load1: f64, quota_age_ms: i64, now_ms: i64, last_ask_ms: i64) -> Vec<Act>`. Oldest queued task first, at most 2 running per project, `TimeOut` after 45 minutes, `AskForWork` at most every 30 minutes. Paused returns only `TimeOut`. Tests: each rule and an empty queue. Commit `feat(core): decide what to launch next`.
 
@@ -226,7 +248,7 @@ Bootstrap commits every signature first, so cards build against stubs instead of
 
 ### Wave 2: the daemon
 
-**`runner`** `app/bring/runner.blood`, min 7. `run_turn(...)` spawns with `spawn_io`, sends each parsed `Out` to one channel, and on stop sends SIGTERM then SIGKILL after 5 seconds to the whole process group. A turn that exits without `Done` is `TurnFailed` with the last 20 stderr lines. Tests use a shell script that replays fixtures. Commit `feat(bring): run agent turns`.
+**`runner`** `app/bring/runner.blood`, min 7. `run_turn(...)` spawns with `spawn_io`, sends each parsed `Out` to one channel, and on stop sends SIGTERM then SIGKILL after 5 seconds to the whole process group. A turn that exits 0 on the `Agy` lane without `Done` sends `Done`. Any other exit without `Done` or `Failed` sends `Failed` with the last 20 stderr lines. Tests use a shell script that replays fixtures. Commit `feat(bring): run agent turns`.
 
 **`daemon-loop`** `app/bring/daemon.blood`, min 9. Implements `Core`. One owner of `State`; reads commands, runner output, a quota tick (30 s) and an autopilot tick (5 s). After a worker finishes: run `check` in its worktree in the same sandbox, compare `main`, then `Ready`, retry once, or `Failed`. On start, tasks that were running go back to `Queued` with their worktree kept. Commit `feat(bring): add the daemon loop`.
 
@@ -313,7 +335,14 @@ Commits: `feat(tui): add sidebar`, `feat(tui): add chat`, `feat(tui): add lanes`
 
 ## Progress and evidence
 
-- [ ] Bootstrap and spikes
+- [x] Bootstrap (2026-12-24). Results:
+  - Ten children streaming through `spawn_io` while HTTP answers: 7.2 ms mean over 100 `curl` calls, process start included.
+  - 5,000-message chat with streaming text: 48 us per frame, release build. Target was 2 ms.
+  - Claude, Codex and `opencode run --standalone` each finished a turn in `bwrap`, wrote in their tree, and were refused a write to the home folder.
+  - `agy` cannot log in there: its login is in the desktop keyring. It gets 0 slots.
+  - Docker was a way out of the sandbox. Covered, then Claude and Codex passed again.
+  - A service used from worker threads must be a `shareable service`, so `Core` is one.
+- [ ] `ui.web` typing test on the Pixel 9, before pool C
 - [ ] Wave 1: logic
 - [ ] Wave 2: daemon
 - [ ] Wave 3: terminal, then daily use

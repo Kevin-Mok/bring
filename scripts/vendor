@@ -9,6 +9,6 @@ want=v0.0.22
 have=$(git -C .ref/blood describe --tags --exact-match 2>/dev/null || true)
 [ "$have" = "$want" ] || { echo "error: .ref/blood is not at $want. Run: git clone --depth 1 -b $want https://github.com/anomalyco/blood.git .ref/blood" >&2; exit 1; }
 rm -rf pkg.new; mkdir pkg.new
-git -C .ref/blood archive "$want" pkg/{abi,ansi,fuzzy,image,regex,terminal,tui,ui,verify} | tar x -C pkg.new --strip-components=1
+git -C .ref/blood archive "$want" pkg/{abi,ansi,fuzzy,http,image,regex,schedule,terminal,tls,tui,ui,verify} | tar x -C pkg.new --strip-components=1
 echo "$want" > pkg.new/.version
 rm -rf pkg; mv pkg.new pkg

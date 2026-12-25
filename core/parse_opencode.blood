@@ -1,0 +1,5 @@
+/// Reads one line of opencode output.
+/// The card `parse-opencode` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn opencode_line(s: str) -> Vec<Out> { [] }

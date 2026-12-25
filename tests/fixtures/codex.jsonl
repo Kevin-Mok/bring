@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"01a2aa97-fe1b-74f2-aa5a-0ae446b66618"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.","severity":"warning"}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"I’ll run `cat note.txt` and return its output verbatim.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_4","type":"command_execution","command":"/usr/bin/bash -lc 'cat note.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"/usr/bin/bash -lc 'cat note.txt'","aggregated_output":"hello fixture\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"hello fixture","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":46704,"cached_input_tokens":23276,"cache_write_input_tokens":0,"output_tokens":51,"reasoning_output_tokens":0}}

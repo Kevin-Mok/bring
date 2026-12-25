@@ -11,7 +11,7 @@ fail() { echo "FAIL $file: $1"; exit 1; }
 [ -f "$file" ] || fail "no such file"
 [ -f "$tests" ] || fail "no test file $tests"
 scripts/vendor || fail "scripts/vendor"
-blood check core app/bring app/gui || fail "blood check"
+blood check core app/bring || fail "blood check"
 lint=$(blood lint "$file" 2>&1) || {
   # Nothing calls an app function until the app cards join the parts, so allow that one rule in app/.
   # A plain `blood lint` at the end of the plan still reports it.

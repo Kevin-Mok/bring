@@ -1,0 +1,13 @@
+/// Git worktrees for tasks.
+/// The card `worktree` in plans/bring.md holds the full contract.
+namespace bringcore
+
+pub fn add(repo: str, task: str, root: str) -> str needs { std.sys.Process } fails { Refused } { "" }
+
+pub fn main_sha(repo: str) -> str needs { std.sys.Process } fails { Refused } { "" }
+
+pub fn diff_stat(tree: str) -> str needs { std.sys.Process } fails { Refused } { "" }
+
+pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } { () }
+
+pub fn drop_if_landed(repo: str, tree: str) -> bool needs { std.sys.Process } fails { Refused } { false }
