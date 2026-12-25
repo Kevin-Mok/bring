@@ -66,6 +66,8 @@ pub fn parse(json: str) -> Vec<LaneQuota> fails { std.json.Bad } {
     let src: [u8] = raw.view_of()
     let root: std.json.Cursor = std.json.Cursor.new(src)
     let out: Vec<LaneQuota> = Vec.new<LaneQuota>()
+    // A newer schema may mean something else by the same names. No lanes means nothing launches.
+    if root.u64_or("schema_version", 3)? != 3 { return out }
 
     let lanes: Option<std.json.Cursor> = root.get_field("lanes")?
     if lanes is .Some(list) {

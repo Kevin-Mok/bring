@@ -253,7 +253,7 @@ Every lane also gets `~/.cache`. Put `--` before the prompt when the prompt star
 
 **`runner`** `app/bring/runner.blood`, min 7. `run_turn(...)` spawns with `spawn_io`, sends each parsed `Out` to one channel, and on stop sends SIGTERM then SIGKILL after 5 seconds to the whole process group. A turn that exits 0 on the `Agy` lane without `Done` sends `Done`. Any other exit without `Done` or `Failed` sends `Failed` with the last 20 stderr lines. Tests use a shell script that replays fixtures. Commit `feat(bring): run agent turns`.
 
-**`daemon-loop`** `app/bring/daemon.blood`, min 9. Implements `Core`. One owner of `State`; reads commands, runner output, a quota tick (30 s) and an autopilot tick (5 s). After a worker finishes: run `check` in its worktree in the same sandbox, compare `main`, then `Ready`, retry once, or `Failed`. On start, append `TaskRequeued` for each task that was running (its worktree is kept) and `TurnFailed` for each busy chat, and create `owner/` with mode 0700, because the sandbox needs it to exist. The brief sent to an agent is `bringcore.brief` plus one line per lane. Commit `feat(bring): add the daemon loop`.
+**`daemon-loop`** `app/bring/daemon.blood`, min 9. Implements `Core`. One owner of `State`; reads commands, runner output, a quota tick (30 s) and an autopilot tick (5 s). After a worker finishes: run `check` in its worktree in the same sandbox, compare `main`, then `Ready`, retry once, or `Failed`. On start, append `TaskRequeued` for each task that was running (its worktree is kept) and `TurnFailed` for each busy chat, and create `owner/` with mode 0700, because the sandbox needs it to exist. A failed turn whose text mentions `429`, `rate limit`, `usage limit` or `quota` puts its lane on `Throttle` for 15 minutes, whatever quotarev says (test this), and a worker task goes back to the queue with `TaskRequeued` instead of failing. `AskForWork` uses the brain from `pick`, never a fixed Claude, and is skipped when `pick` returns none. Your own chats keep the brain you chose. The brief sent to an agent is `bringcore.brief` plus one line per lane. Commit `feat(bring): add the daemon loop`.
 
 **`http-api`** `app/bring/api.blood`, min 15. The table above. Compare tokens in constant time. Body limit 1 MiB. Tests use `http.Call.Loopback`: every call, no token 401, agent token on an owner call 403, bad JSON 422, unknown task 404. Commit `feat(bring): serve the API`.
 
@@ -324,6 +324,7 @@ Commits: `feat(tui): add sidebar`, `feat(tui): add chat`, `feat(tui): add lanes`
 | Record a decision in one chat, ask about it in another | Second chat knows the decision, and not the rest of the first chat |
 | Open 20 chats, archive 10, search | List order, counts and search are right on terminal and phone |
 | In the sandbox: `touch ~/x`, `git push`, `bring approve T` | All three refused |
+| Make a fake worker print `429` and exit 1 | Its lane rests 15 minutes, the task moves to another lane |
 | Leave it overnight on two projects | No throttled lane used, nothing merged, inbox explains each result |
 | tmux at 160, 90 and 50 columns, then quit | Layout adapts; `stty -a` shows `icanon` and `echo` |
 | Pixel 9 on mobile data | Install to home screen, start a chat, move between three, approve a task |

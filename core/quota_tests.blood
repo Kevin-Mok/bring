@@ -180,3 +180,9 @@ test "malformed json fails with Bad" {
     let not_json = try { let _ = parse("quota")?; false } catch { std.json.Bad { .. } => true }
     assert not_json
 }
+
+test "an unknown schema version yields no lanes" {
+    let lanes = "\"lanes\":[{\"provider\":\"codex\",\"status\":\"SURPLUS\"}]"
+    assert parse("{\"schema_version\":3,$lanes}")?.len() == 1
+    assert parse("{\"schema_version\":4,$lanes}")?.len() == 0
+}
