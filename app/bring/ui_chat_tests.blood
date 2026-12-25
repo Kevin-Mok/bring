@@ -75,10 +75,35 @@ test "chat follows the tail and scrolling up shows the start" {
     assert app.contains("oldest-marker 79")
     assert !app.contains("oldest-marker 0")
 
-    let up = ChatPane { chat: "c1", follow: false }
+    let up = ChatPane { chat: "c1", follow: false, scroll: 10, upto: 80 }
     let _ = app.draw() { v => chat_draw(up, snap, true, mut v) }
-    assert app.contains("oldest-marker 0")
+    assert app.contains("oldest-marker 69")
     assert !app.contains("oldest-marker 79")
+
+    let far = ChatPane { chat: "c1", follow: false, scroll: 900, upto: 80 }
+    let _ = app.draw() { v => chat_draw(far, snap, true, mut v) }
+    assert app.contains("oldest-marker 0")
+}
+
+test "new text does not move a scrolled chat" {
+    let turns: Vec<bringcore.Event> = []
+    for i in 0..40u64 { turns.push(chat_t_event(i + 1u64, .AgentText, "marker $i")) }
+    let snap = chat_t_one(move turns)
+    let up = ChatPane { chat: "c1", follow: false, scroll: 5, upto: 30 }
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(40u16, 10u16)
+    let _ = app.draw() { v => chat_draw(up, snap, true, mut v) }
+    assert app.contains("marker 24")
+    assert !app.contains("marker 25")
+}
+
+test "the end of a message taller than the pane is visible" {
+    let long = ""
+    for i in 0..60 { long.push("word$i ") }
+    let snap = chat_t_one([chat_t_event(1, .AgentText, "${long}the-end")])
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(40u16, 10u16)
+    let _ = app.draw() { v => chat_draw(ChatPane { chat: "c1" }, snap, true, mut v) }
+    assert app.contains("the-end")
+    assert !app.contains("word0 ")
 }
 
 test "composer shows the draft and a placeholder" {
@@ -128,17 +153,14 @@ test "typing fills the composer and enter sends it" {
     assert pane.input.is_empty()
 }
 
-test "b opens the brain menu only when the composer is empty" {
+test "ctrl-b opens the brain menu and a plain b is typed" {
     let snap = chat_t_one([])
     let pane = ChatPane { chat: "c1" }
     let _ = chat_key(mut pane, snap, chat_t_key(98u32))
+    assert !pane.brains
+    assert pane.input.text() == "b"
+    let _ = chat_key(mut pane, snap, terminal.Event.Key { code: 98u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
     assert pane.brains
-    assert pane.input.is_empty()
-
-    let typed = ChatPane { chat: "c1", input: tui.TextInputState.multiline().with_text("x") }
-    let _ = chat_key(mut typed, snap, chat_t_key(98u32))
-    assert !typed.brains
-    assert typed.input.text() == "xb"
 }
 
 test "a number in the brain menu switches lane" {
