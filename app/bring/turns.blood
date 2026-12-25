@@ -3,16 +3,183 @@
 namespace bring
 
 /// The whole prompt for one turn of a chat.
-pub fn chat_prompt(s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, chat: str, rules: str) -> str { "" }
+pub fn chat_prompt(s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, chat: str, rules: str) -> str {
+    let parts: Vec<str> = []
+    if !rules.is_empty() { parts.push(rules.clone()) }
+    parts.push(bringcore.brief(s, chat))
+    let lane_lines = ""
+    for q in lanes {
+        lane_lines.push("${turns_lane_name(q.lane)} ${turns_status_name(q.status)}\n")
+    }
+    if !lane_lines.is_empty() { parts.push(lane_lines) }
+    let messages = turns_chat_messages(s, chat)
+    if !messages.is_empty() { parts.push(messages) }
+    std.text.join(parts, "\n\n")
+}
 
 /// The whole prompt for a worker. `failure` is what the last check printed, or empty.
-pub fn worker_prompt(t: bringcore.Task, rules: str, failure: str) -> str { "" }
+pub fn worker_prompt(t: bringcore.Task, rules: str, failure: str) -> str {
+    let parts: Vec<str> = []
+    if !rules.is_empty() { parts.push(rules.clone()) }
+    parts.push("project: ${t.project}")
+    parts.push("title: ${t.title}")
+    parts.push("brief: ${t.brief}")
+    parts.push("check: ${t.check}")
+    if !failure.is_empty() {
+        let tail = turns_tail(failure, 4000u64)
+        parts.push("last failure:\n$tail")
+    }
+    std.text.join(parts, "\n\n")
+}
 
 /// The prompt for a planning chat that should fill `slots` free workers.
-pub fn plan_prompt(s: bringcore.State, projects: Vec<bringcore.Project>, slots: u64) -> str { "" }
+pub fn plan_prompt(s: bringcore.State, projects: Vec<bringcore.Project>, slots: u64) -> str {
+    let lines: Vec<str> = []
+    for p in projects {
+        if !p.autopilot { continue }
+        let ready = turns_ready_count(s, p.name)
+        if ready < 3u64 {
+            lines.push("- ${p.name}: $ready waiting for approval, needs more work\n")
+        }
+    }
+    if lines.is_empty() { return "" }
+    let out = "Plan work for these projects.\n"
+    for line in lines { out.push(line) }
+    out.push("\nAsk for at most $slots tasks.")
+    out
+}
 
 /// Whether a failed turn's text says the lane is out of quota.
-pub fn rate_limited(why: str) -> bool { false }
+pub fn rate_limited(why: str) -> bool {
+    let s = std.text.lower(why)
+    if s.contains("rate limit") || s.contains("usage limit") || s.contains("quota") { return true }
+    turns_has_429(s)
+}
 
 /// `q` with every lane that is still resting at `now_ms` set to `Throttle`.
-pub fn with_rests(q: Vec<bringcore.LaneQuota>, rests: Vec<(bringcore.Lane, i64)>, now_ms: i64) -> Vec<bringcore.LaneQuota> { q.clone() }
+pub fn with_rests(q: Vec<bringcore.LaneQuota>, rests: Vec<(bringcore.Lane, i64)>, now_ms: i64) -> Vec<bringcore.LaneQuota> {
+    let out: Vec<bringcore.LaneQuota> = q.clone()
+    for i in 0..out.len() {
+        let lane = out[i].lane
+        if turns_resting(rests, lane, now_ms) { out[i].status = .Throttle }
+    }
+    out
+}
+
+priv fn turns_chat_index(s: bringcore.State, chat: str) -> Option<u64> {
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == chat { return .Some(i) }
+    }
+    .None
+}
+
+/// A resumed session only needs what Kevin said since the agent last spoke.
+priv fn turns_chat_messages(s: bringcore.State, chat: str) -> str {
+    let .Some(i) = turns_chat_index(s, chat) else { return "" }
+    if s.chats[i].session.is_empty() {
+        return turns_last_twenty(s, i)
+    }
+    let start = 0u64
+    let len = s.chats[i].turns.len()
+    for j in 0..len {
+        let kind = s.chats[i].turns[j].kind
+        if kind == .AgentText || kind == .AgentTool { start = j + 1u64 }
+    }
+    let out = ""
+    for j in start..len {
+        if s.chats[i].turns[j].kind == .UserSaid {
+            out.push("Kevin: ${s.chats[i].turns[j].text}\n")
+        }
+    }
+    out
+}
+
+/// A new session starts from the last twenty user and agent lines. The oldest
+/// whole lines go first; a single line larger than the budget is cut at a char
+/// boundary, so the newest is shortened but never dropped.
+priv fn turns_last_twenty(s: bringcore.State, i: u64) -> str {
+    let picks: Vec<u64> = []
+    let len = s.chats[i].turns.len()
+    for j in 0..len {
+        let kind = s.chats[i].turns[j].kind
+        if kind == .UserSaid || kind == .AgentText { picks.push(j) }
+    }
+    let from = if picks.len() > 20u64 { picks.len() - 20u64 } else { 0u64 }
+    let lines: Vec<str> = []
+    let total = 0u64
+    for k in from..picks.len() {
+        let j = picks[k]
+        let who = if s.chats[i].turns[j].kind == .UserSaid { "Kevin" } else { "CTO" }
+        let line = "$who: ${s.chats[i].turns[j].text}\n"
+        total += line.len()
+        lines.push(line)
+    }
+    while total > 24000u64 && lines.len() > 1u64 {
+        total -= lines[0].len()
+        lines = lines.slice(1u64, lines.len())
+    }
+    if total > 24000u64 {
+        let cut = std.text.floor_char_boundary(lines[0], 24000u64)
+        return lines[0][0..cut].clone()
+    }
+    std.text.join(lines, "")
+}
+
+/// The last `max` bytes of `text`, moved down to a char boundary so it stays valid.
+priv fn turns_tail(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let start = std.text.floor_char_boundary(text, text.len() - max)
+    text[start..text.len()].clone()
+}
+
+priv fn turns_ready_count(s: bringcore.State, project: str) -> u64 {
+    let n = 0u64
+    for t in s.tasks {
+        if t.project == project && t.state == .Ready { n += 1u64 }
+    }
+    n
+}
+
+/// Reads as `429` only when no digit touches it, so `1429` and `4291` are ignored.
+priv fn turns_has_429(s: str) -> bool {
+    let from = 0u64
+    while from < s.len() {
+        let at: Option<u64> = try std.text.find_from(s, "429", from)
+        let .Some(i) = at else { return false }
+        let before = i == 0u64 || !std.text.is_ascii_digit(s.byte(i - 1u64))
+        let after = i + 3u64
+        let after_free = after >= s.len() || !std.text.is_ascii_digit(s.byte(after))
+        if before && after_free { return true }
+        from = i + 1u64
+    }
+    false
+}
+
+priv fn turns_resting(rests: Vec<(bringcore.Lane, i64)>, lane: bringcore.Lane, now_ms: i64) -> bool {
+    for r in rests {
+        if r.0 == lane && r.1 > now_ms { return true }
+    }
+    false
+}
+
+priv fn turns_lane_name(lane: bringcore.Lane) -> str {
+    match lane {
+        .Od => "od"
+        .Codex => "codex"
+        .Zai => "zai"
+        .Free => "free"
+        .Claude => "claude"
+        .Agy => "agy"
+        .Go => "go"
+    }
+}
+
+priv fn turns_status_name(status: bringcore.Status) -> str {
+    match status {
+        .UseNow => "use now"
+        .Surplus => "surplus"
+        .OnPace => "on pace"
+        .Throttle => "throttle"
+        .Unknown => "unknown"
+    }
+}

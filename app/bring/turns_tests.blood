@@ -1,0 +1,223 @@
+/// Tests for the `turn-text` card: chat, worker and planning prompts, rate limits and rests.
+namespace bring
+
+priv fn turns_event(seq: u64, kind: bringcore.Kind, move text: str) -> bringcore.Event {
+    bringcore.Event { seq, at_ms: 0, kind, chat: "c1", text }
+}
+
+priv fn turns_chat(move id: str, move session: str, move turns: Vec<bringcore.Event>) -> bringcore.Chat {
+    bringcore.Chat {
+        id,
+        brain: bringcore.Brain { lane: .Claude, model: "sonnet", effort: "low" },
+        session,
+        turns,
+    }
+}
+
+priv fn turns_state(move chats: Vec<bringcore.Chat>) -> bringcore.State {
+    bringcore.State { chats }
+}
+
+priv fn turns_state_with_tasks(move chats: Vec<bringcore.Chat>, move tasks: Vec<bringcore.Task>) -> bringcore.State {
+    bringcore.State { chats, tasks }
+}
+
+priv fn turns_quota(lane: bringcore.Lane, status: bringcore.Status) -> bringcore.LaneQuota {
+    bringcore.LaneQuota { lane, status, model: "m" }
+}
+
+priv fn turns_ready(id: str, project: str) -> bringcore.Task {
+    bringcore.Task { id: id.clone(), chat: "c1", project: project.clone(), title: "T", brief: "b", check: "c", state: .Ready }
+}
+
+priv fn turns_task(id: str) -> bringcore.Task {
+    bringcore.Task { id: id.clone(), chat: "c1", project: "fondly", title: "Fix sidebar", brief: "make it green", check: "scripts/check" }
+}
+
+priv fn turns_at(hay: str, needle: str) -> u64 {
+    std.text.find(hay, needle) ?? 999_999u64
+}
+
+test "chat_prompt puts rules, brief, lanes and messages in order" {
+    let turns: Vec<bringcore.Event> = [
+        turns_event(1u64, .UserSaid, "get fondly's sidebar done"),
+        turns_event(2u64, .AgentText, "Two tasks queued."),
+    ]
+    let s = turns_state([turns_chat("c1", "", move turns)])
+    let lanes: Vec<bringcore.LaneQuota> = [turns_quota(.Od, .Surplus), turns_quota(.Codex, .UseNow)]
+    let out = chat_prompt(s, lanes, "c1", "RULES-TEXT")
+    assert out.starts_with("RULES-TEXT")
+    assert turns_at(out, "RULES-TEXT") < turns_at(out, "bring brief")
+    assert turns_at(out, "bring brief") < turns_at(out, "od surplus")
+    assert turns_at(out, "od surplus") < turns_at(out, "Kevin: get fondly's sidebar done")
+    assert out.contains("codex use now")
+    assert out.contains("CTO: Two tasks queued.")
+}
+
+test "without a session only the last twenty turns are sent" {
+    let turns: Vec<bringcore.Event> = []
+    for i in 0..30u64 {
+        turns.push(turns_event(i + 1u64, .UserSaid, "m[$i]"))
+    }
+    let s = turns_state([turns_chat("c1", "", move turns)])
+    let out = chat_prompt(s, [], "c1", "R")
+    assert !out.contains("Kevin: m[9]\n")
+    assert out.contains("Kevin: m[10]\n")
+    assert out.contains("Kevin: m[29]\n")
+    assert !out.contains("Kevin: m[0]\n")
+}
+
+test "a session sends only messages after the last agent turn" {
+    let turns: Vec<bringcore.Event> = [
+        turns_event(1u64, .UserSaid, "old-question"),
+        turns_event(2u64, .AgentText, "old-answer"),
+        turns_event(3u64, .AgentTool, "edit src/main.blood"),
+        turns_event(4u64, .UserSaid, "new-question"),
+        turns_event(5u64, .UserSaid, "follow-up"),
+    ]
+    let s = turns_state([turns_chat("c1", "sess-1", move turns)])
+    let out = chat_prompt(s, [], "c1", "R")
+    assert out.contains("Kevin: new-question")
+    assert out.contains("Kevin: follow-up")
+    assert !out.contains("old-question")
+    assert !out.contains("old-answer")
+}
+
+test "another chat's text never appears in a prompt" {
+    let one: Vec<bringcore.Event> = [turns_event(1u64, .UserSaid, "chat-one-words")]
+    let two: Vec<bringcore.Event> = [turns_event(2u64, .UserSaid, "chat-two-secret")]
+    let chats: Vec<bringcore.Chat> = [turns_chat("c1", "", move one), turns_chat("c2", "", move two)]
+    let s = turns_state(move chats)
+    let out = chat_prompt(s, [], "c1", "R")
+    assert out.contains("chat-one-words")
+    assert !out.contains("chat-two-secret")
+}
+
+test "the oldest messages are dropped to fit 24,000 bytes" {
+    let old = "OLDEST-MARK${std.text.repeat("a", 10_000u64)}"
+    let mid = "MIDDLE-MARK${std.text.repeat("b", 10_000u64)}"
+    let new = "NEWEST-MARK${std.text.repeat("c", 5_000u64)}"
+    let turns: Vec<bringcore.Event> = [
+        turns_event(1u64, .UserSaid, old),
+        turns_event(2u64, .AgentText, mid),
+        turns_event(3u64, .UserSaid, new),
+    ]
+    let s = turns_state([turns_chat("c1", "", move turns)])
+    let out = chat_prompt(s, [], "c1", "")
+    assert !out.contains("OLDEST-MARK")
+    assert out.contains("MIDDLE-MARK")
+    assert out.contains("NEWEST-MARK")
+}
+
+test "a single oversized message is cut and keeps the newest part" {
+    let huge = "START-MARK${std.text.repeat("y", 24_000u64)}TAIL-MARK"
+    let turns: Vec<bringcore.Event> = [turns_event(1u64, .UserSaid, huge)]
+    let s = turns_state([turns_chat("c1", "", move turns)])
+    let out = chat_prompt(s, [], "c1", "")
+    assert out.contains("START-MARK")
+    assert !out.contains("TAIL-MARK")
+}
+
+test "a multi-byte character at the 24,000 byte cut is not split" {
+    let huge = "${std.text.repeat("😀", 6_001u64)}TAIL-MARK"
+    let turns: Vec<bringcore.Event> = [turns_event(1u64, .UserSaid, huge)]
+    let s = turns_state([turns_chat("c1", "", move turns)])
+    let out = chat_prompt(s, [], "c1", "")
+    assert !out.contains("TAIL-MARK")
+    assert out.ends_with("😀")
+}
+
+test "worker_prompt carries rules, project, title, brief, check and failure" {
+    let out = worker_prompt(turns_task("t1"), "RULES", "check failed at line 4")
+    assert out.starts_with("RULES")
+    assert out.contains("project: fondly")
+    assert out.contains("title: Fix sidebar")
+    assert out.contains("brief: make it green")
+    assert out.contains("check: scripts/check")
+    assert out.contains("check failed at line 4")
+}
+
+test "worker_prompt keeps only the last 4,000 bytes of a failure" {
+    let f = "EARLY-MARK${std.text.repeat("x", 5_000u64)}LATE-MARK"
+    let out = worker_prompt(turns_task("t1"), "R", f)
+    assert !out.contains("EARLY-MARK")
+    assert out.contains("LATE-MARK")
+}
+
+test "a multi-byte failure cut stays valid" {
+    let f = "${std.text.repeat("😀", 1_100u64)}FAIL-END"
+    let out = worker_prompt(turns_task("t1"), "R", f)
+    assert out.contains("FAIL-END")
+    assert out.contains("😀")
+}
+
+test "plan_prompt lists autopilot projects under three ready tasks" {
+    let tasks: Vec<bringcore.Task> = [
+        turns_ready("r1", "p1"),
+        turns_ready("r2", "p1"),
+        turns_ready("r3", "p2"),
+        turns_ready("r4", "p2"),
+        turns_ready("r5", "p2"),
+        turns_ready("r6", "p3"),
+    ]
+    let projects: Vec<bringcore.Project> = [
+        bringcore.Project { name: "p1", path: "/x/p1", autopilot: true },
+        bringcore.Project { name: "p2", path: "/x/p2", autopilot: true },
+        bringcore.Project { name: "p3", path: "/x/p3", autopilot: false },
+    ]
+    let s = turns_state_with_tasks([], move tasks)
+    let out = plan_prompt(s, projects, 4u64)
+    assert out.contains("p1")
+    assert !out.contains("p2")
+    assert !out.contains("p3")
+    assert out.contains("4")
+}
+
+test "plan_prompt is empty when every autopilot project is full" {
+    let tasks: Vec<bringcore.Task> = [
+        turns_ready("r1", "p1"),
+        turns_ready("r2", "p1"),
+        turns_ready("r3", "p1"),
+    ]
+    let projects: Vec<bringcore.Project> = [bringcore.Project { name: "p1", path: "/x/p1", autopilot: true }]
+    let s = turns_state_with_tasks([], move tasks)
+    assert plan_prompt(s, projects, 3u64).is_empty()
+}
+
+test "rate_limited spots quota words in any case" {
+    assert rate_limited("429 Too Many Requests")
+    assert rate_limited("RATE LIMIT hit")
+    assert rate_limited("usage LIMIT reached")
+    assert rate_limited("out of QUOTA")
+    assert !rate_limited("all good")
+}
+
+test "429 counts only when no other digit touches it" {
+    assert rate_limited("error 429 here")
+    assert rate_limited("429")
+    assert !rate_limited("1429")
+    assert !rate_limited("4291")
+    assert !rate_limited("429429")
+    assert !rate_limited("x4290y")
+}
+
+test "with_rests throttles a lane until its rest ends" {
+    let q: Vec<bringcore.LaneQuota> = [
+        turns_quota(.Od, .Surplus),
+        turns_quota(.Codex, .UseNow),
+        turns_quota(.Claude, .Throttle),
+    ]
+    let rests: Vec<(bringcore.Lane, i64)> = [(.Od, 200i64), (.Codex, 100i64)]
+    let out = with_rests(q, rests, 150i64)
+    assert out[0].status == .Throttle
+    assert out[1].status == .UseNow
+    assert out[2].status == .Throttle
+}
+
+test "an ended rest, or one for another lane, changes nothing" {
+    let q: Vec<bringcore.LaneQuota> = [turns_quota(.Od, .Surplus), turns_quota(.Codex, .UseNow)]
+    let rests: Vec<(bringcore.Lane, i64)> = [(.Od, 50i64), (.Zai, 300i64)]
+    let out = with_rests(q, rests, 150i64)
+    assert out[0].status == .Surplus
+    assert out[1].status == .UseNow
+}
