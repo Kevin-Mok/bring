@@ -170,7 +170,9 @@ test "a chat gets no writable project path and a worker does" {
 
     let worker: std.sys.Command = launch_turn(launch_codex(), true)
     assert launch_pair_at(worker, "--bind", "/home/u/coding/proj")
-    assert launch_pair_at(worker, "--bind", "/home/u/coding/proj/.git")
+    assert !launch_pair_at(worker, "--bind", "/home/u/coding/proj/.git")
+    assert launch_pair_at(worker, "--bind", "/home/u/coding/proj/.git/objects")
+    assert launch_pair_at(worker, "--ro-bind", "/home/u/coding/proj/.git")
 }
 
 test "settings are bound read-only after the writable state" {
@@ -204,24 +206,31 @@ test "bwrap accepts the flags and keeps its promises" {
         let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/var/tmp", "bring-launch")?
         defer std.r#test.TempDir.close_quiet(move d)
         let home: str = std.r#test.TempDir.path(d)
-        for dir in [".ssh", ".config/gh", ".local/state/bring/owner", ".claude", ".cache", "tree", "git/hooks"] {
+        for dir in [".ssh", ".config/gh", ".local/state/bring/owner", ".claude", ".cache", "repo"] {
             std.sys.Fs.make_dir_all("$home/$dir")?
         }
         std.sys.write_text("$home/.ssh/key", "secret")?
         std.sys.write_text("$home/.local/state/bring/owner/token", "secret")?
         std.sys.write_text("$home/.claude/settings.json", "{}")?
-        std.sys.write_text("$home/git/config", "")?
-        let cmd = command(Brain { lane: .Claude, model: "m" }, "hi", "", "$home/tree", "$home/git", home, true)
+        let setup: Vec<str> = ["init -q -b main", "-c user.name=t -c user.email=t@t commit -q --allow-empty -m a"]
+        for line in setup {
+            let git = std.sys.command("git")
+            std.sys.in_dir(mut git, "$home/repo")
+            for a in line.split(" ") { std.sys.arg(mut git, a) }
+            let _ = std.sys.Process.run(git)?
+        }
+        assert add("$home/repo", "t1", "$home/trees")? == "$home/trees/t1"
+        let cmd = command(Brain { lane: .Claude, model: "m" }, "hi", "", "$home/trees/t1", "$home/repo/.git", home, true)
         let at = cmd.args.index_of("claude") ?? 0
         let args: Vec<str> = []
         for i in 0..at { args.push(cmd.args[i].clone()) }
         args.push("sh")
         args.push("-c")
-        args.push("cd \"$$0\"; try() { if sh -c \"$$2\" >/dev/null 2>&1; then echo \"$$1 yes\"; else echo \"$$1 no\"; fi; }; try tree 'echo x > tree/f'; try git 'echo x > git/f'; try home 'echo x > f'; try hook 'echo x > git/hooks/h'; try config 'echo x > git/config'; try settings 'echo x > .claude/settings.json'; try key 'cat .ssh/key'; try token 'cat .local/state/bring/owner/token'; try dns 'cat /etc/resolv.conf'; try docker 'test -S /run/docker.sock'; try others 'ls -d /proc/[1-9][0-9][0-9][0-9]'")
+        args.push("cd \"$$0\"; try() { if sh -c \"$$2\" >/dev/null 2>&1; then echo \"$$1 yes\"; else echo \"$$1 no\"; fi; }; try tree 'echo x > trees/t1/f'; try commit 'cd trees/t1 && git add f && git -c user.name=t -c user.email=t@t commit -qm b'; try pointer 'echo x > trees/t1/.git'; try swap 'mv trees/t1/.git trees/t1/g'; try common 'echo x > repo/.git/worktrees/t1/commondir'; try entry 'mv repo/.git/worktrees/t1 repo/.git/worktrees/t2'; try extra 'echo x > repo/.git/commondir'; try own 'echo x > repo/.git/worktrees/t1/config.worktree'; try main 'git -C repo update-ref refs/heads/main bring/t1'; try home 'echo x > f'; try hook 'echo x > repo/.git/hooks/h'; try config 'echo x > repo/.git/config'; try settings 'echo x > .claude/settings.json'; try key 'cat .ssh/key'; try token 'cat .local/state/bring/owner/token'; try dns 'cat /etc/resolv.conf'; try docker 'test -S /run/docker.sock'; try others 'ls -d /proc/[1-9][0-9][0-9][0-9]'")
         args.push(home)
         cmd.args = args
         let out = std.sys.Process.run_status(cmd)?
         assert out.stderr == ""
-        assert out.stdout == "tree yes\ngit yes\nhome no\nhook no\nconfig no\nsettings no\nkey no\ntoken no\ndns yes\ndocker no\nothers no\n"
+        assert out.stdout == "tree yes\ncommit yes\npointer no\nswap no\ncommon no\nentry no\nextra no\nown no\nmain no\nhome no\nhook no\nconfig no\nsettings no\nkey no\ntoken no\ndns yes\ndocker no\nothers no\n"
     }
 }

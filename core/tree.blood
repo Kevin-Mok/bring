@@ -72,7 +72,27 @@ priv fn tree_path_of(repo: str, branch: str) -> str needs { std.sys.Process } fa
     fail Refused { why: "no worktree holds $branch" }
 }
 
+/// The task's worktree, made or reused. Call it before every launch: the sandbox binds the two
+/// branch directories, and git removes them when it packs refs.
 pub fn add(repo: str, task: str, root: str) -> str needs { std.sys.Process } fails { Refused } {
+    let path: str = tree_add(repo, task, root)?
+    let dirs: Vec<str> = tree_ok(repo, ["rev-parse", "--path-format=absolute", "--git-path", "refs/heads/bring", "--git-path", "logs/refs/heads/bring"])?.stdout.lines()
+    let cmd: std.sys.Command = std.sys.command("mkdir")
+    std.sys.arg(mut cmd, "-p")
+    for i in 0..dirs.len() { std.sys.arg(mut cmd, dirs[i]) }
+    let made: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail Refused { why: "cannot run mkdir" } }
+    if !tree_clean(made) { fail Refused { why: tree_why(made) } }
+    path
+}
+
+/// Git enters a nested repository and obeys its config, which an agent could have written.
+priv fn tree_no_nested(tree: str) needs { std.sys.Process } fails { Refused } {
+    for line in tree_ok(tree, ["ls-files", "--stage"])?.stdout.lines() {
+        if line.starts_with("160000 ") { fail Refused { why: "the work contains a nested Git repository" } }
+    }
+}
+
+priv fn tree_add(repo: str, task: str, root: str) -> str needs { std.sys.Process } fails { Refused } {
     let path: str = std.path.join(root, task)
     let existing = tree_try(path.clone(), ["rev-parse", "--show-toplevel"])
     if existing is .Some(output) {
@@ -95,12 +115,14 @@ pub fn main_sha(repo: str) -> str needs { std.sys.Process } fails { Refused } {
 }
 
 pub fn diff_stat(tree: str) -> str needs { std.sys.Process } fails { Refused } {
+    tree_no_nested(tree)?
     tree_ok(tree, ["diff", "--stat", "--merge-base", "main"])?.stdout.trim()
 }
 
 pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } {
     let branch: str = "bring/$task"
     let tree: str = tree_path_of(repo, branch)?
+    tree_no_nested(tree)?
     let head: str = tree_ok(repo, ["symbolic-ref", "--short", "HEAD"])?.stdout.trim()
     if head != "main" { fail Refused { why: "checkout is on $head, not main" } }
     let main_paths: Vec<str> = tree_paths(tree_ok(repo, ["status", "--porcelain"])?.stdout)
@@ -130,6 +152,7 @@ pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } {
 
 pub fn drop_if_landed(repo: str, tree: str) -> bool needs { std.sys.Process } fails { Refused } {
     if tree_try(tree, ["rev-parse", "--show-toplevel"]) is .None { return true }
+    tree_no_nested(tree)?
     let branch: str = tree_ok(tree, ["rev-parse", "--abbrev-ref", "HEAD"])?.stdout.trim()
     let landed: std.sys.Output = tree_run(repo, ["merge-base", "--is-ancestor", branch.clone(), "main"])?
     if !tree_clean(landed) { return false }

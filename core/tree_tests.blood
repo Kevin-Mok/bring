@@ -266,3 +266,17 @@ test "a hook left in the shared .git never runs" {
         assert !(std.sys.Fs.exists("${base}/ran")?)
     }
 }
+
+test "a nested repository is refused before git looks inside it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-tree-nested")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let repo: str = tree_t_repo(base, "one\n")?
+        let tree: str = add(repo, "c1", "${base}/trees")?
+        let head: str = tree_t_git(tree, ["rev-parse", "HEAD"])?.stdout.trim()
+        let _ = tree_t_git(tree, ["update-index", "--add", "--cacheinfo", "160000,$head,sub"])?
+        let why: str = try { diff_stat(tree)? } catch { Refused { why } => why }
+        assert why.contains("nested")
+    }
+}

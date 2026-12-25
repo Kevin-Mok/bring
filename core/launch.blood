@@ -162,15 +162,23 @@ pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home
         launch_bind(mut cmd, "--ro-bind-try", settings[i])
     }
 
-    // A worker owns its worktree and the repo's `.git`; a chat owns nothing.
+    // A worker owns its worktree and what a commit writes in the repo's `.git`; a chat owns nothing.
     if worker && !cwd.is_empty() {
         launch_bind(mut cmd, "--bind", cwd)
     }
     if worker && !git_dir.is_empty() {
-        launch_bind(mut cmd, "--bind", git_dir)
-        // Git runs what these name, and it also runs outside the sandbox.
-        launch_bind(mut cmd, "--ro-bind-try", std.path.join(git_dir, "hooks"))
-        launch_bind(mut cmd, "--ro-bind-try", std.path.join(git_dir, "config"))
+        // The daemon runs git on this repo outside the sandbox, and git runs commands its config
+        // names. So the rest of `.git` stays read-only, and so does every file that says where
+        // the config is. This also keeps `main` out of reach.
+        launch_bind(mut cmd, "--bind", std.path.join(git_dir, "objects"))
+        launch_bind(mut cmd, "--bind", std.path.join(git_dir, "refs/heads/bring"))
+        launch_bind(mut cmd, "--bind", std.path.join(git_dir, "logs/refs/heads/bring"))
+        let entry: str = std.path.join(std.path.join(git_dir, "worktrees"), std.path.file_name(cwd) ?? "")
+        launch_bind(mut cmd, "--bind", entry)
+        launch_bind(mut cmd, "--ro-bind", std.path.join(entry, "commondir"))
+        launch_bind(mut cmd, "--ro-bind", std.path.join(entry, "gitdir"))
+        launch_bind_to(mut cmd, "--ro-bind", "/dev/null", std.path.join(entry, "config.worktree"))
+        launch_bind(mut cmd, "--ro-bind", std.path.join(cwd, ".git"))
     }
     if !cwd.is_empty() {
         std.sys.in_dir(mut cmd, cwd)
