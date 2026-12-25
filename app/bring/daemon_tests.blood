@@ -109,8 +109,18 @@ priv fn daemon_t_seed(dir: str, es: Vec<bringcore.Event>) needs { std.sys.Fs } {
             task: e.task.clone()
             text: e.text.clone()
         }
-        let _ = (try bringcore.append(dir.clone(), with_seq))
+        let _ = (try bringcore.append(dir, with_seq))
     }
+}
+
+/// Waits until `path` appears, so a test waits on what the agent did instead of sleeping.
+/// True when it appeared before ten seconds passed.
+priv fn daemon_t_wait_for(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Fs.exists(path) ?? false { return true }
+    }
+    std.sys.Fs.exists(path) ?? false
 }
 
 priv fn daemon_t_home(base: str) -> str {
@@ -156,7 +166,8 @@ test "messages sent during a turn all go to one next turn" {
             let cid: str = Core.send(Cmd.NewChat { project: "", text: "first" })?
             scope {
                 let turn = fork { DaemonCtl.work() }
-                std.sys.Clock.sleep(std.time.millis(700i64))
+                // Wait for the first turn's prompt, so the two messages land during it.
+                assert daemon_t_wait_for(std.path.join(home.clone(), "prompts"))
                 let second = try { Core.send(Cmd.Say { chat: cid.clone(), text: "second" })? }
                 let third = try { Core.send(Cmd.Say { chat: cid, text: "third" })? }
                 // The chat already has a turn, so no second one may start beside it.
@@ -587,7 +598,8 @@ test "stopping a running task ends its agent and keeps it stopped" {
             let began: u64 = std.sys.Clock.now()
             scope {
                 let turn = fork { DaemonCtl.work() }
-                std.sys.Clock.sleep(std.time.millis(300i64))
+                // Wait until the agent has the prompt, so `Stop` reaches a running turn.
+                assert daemon_t_wait_for(std.path.join(home.clone(), "prompts"))
                 // Hold the send's result so the fork is joined on every path.
                 let stop = try { Core.send(Cmd.Stop { task: tid })? }
                 assert std.tasks.Task.join_ok(move turn)
@@ -609,15 +621,17 @@ test "stopping a task ends its check" {
         daemon_t_login(home.clone())
         let repo: str = daemon_t_repo(base)
         let project: bringcore.Project = daemon_t_project(repo, "demo")
+        let checking: str = std.r#test.TempDir.join(d, "checking")?
         provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
-            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "sleep 30" })?
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "touch '$checking'; sleep 30" })?
             DaemonCtl.tick(60_000i64)
             let _ = DaemonCtl.work()
             let _ = DaemonCtl.work()
             let began: u64 = std.sys.Clock.now()
             scope {
                 let turn = fork { DaemonCtl.work() }
-                std.sys.Clock.sleep(std.time.millis(1_500i64))
+                // Wait until the check is really running, so `Stop` ends it.
+                assert daemon_t_wait_for(checking.clone())
                 // Hold the send's result so the fork is joined on every path.
                 let stop = try { Core.send(Cmd.Stop { task: tid })? }
                 assert std.tasks.Task.join_ok(move turn)
@@ -766,7 +780,8 @@ test "a closing daemon ends its turns and starts nothing" {
             let began: u64 = std.sys.Clock.now()
             scope {
                 let turn = fork { DaemonCtl.work() }
-                std.sys.Clock.sleep(std.time.millis(300i64))
+                // Wait until the turn is under way, so `close` has a running turn to end.
+                assert daemon_t_wait_for(std.path.join(home.clone(), "prompts"))
                 DaemonCtl.close()
                 assert std.tasks.Task.join_ok(move turn)
             }

@@ -85,8 +85,8 @@ test "the projects file round-trips through JSON" {
         let config: str = std.path.join(home.clone(), ".config/bring")
         let _ = (try std.sys.Fs.make_dir_all(config.clone()))
         let p: bringcore.Project = bringcore.Project { name: "demo", path: "/tmp/demo", mode: bringcore.Mode.Local, merge: bringcore.Merge.Ask, autopilot: true }
-        let list: Vec<bringcore.Project> = [p.clone()]
-        let _ = (try std.sys.write_text(std.path.join(config.clone(), "projects.json"), std.json.encode(list.clone())))
+        let list: Vec<bringcore.Project> = [p]
+        let _ = (try std.sys.write_text(std.path.join(config.clone(), "projects.json"), std.json.encode(list)))
         let read: std.Result<Vec<bringcore.Project>, str> = daemon_serve_projects(home.clone())
         match read {
             .Ok(v) => {

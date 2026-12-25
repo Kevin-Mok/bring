@@ -54,7 +54,7 @@ pub fn serve(port: u16) -> u8 needs { http.App, DaemonCtl, std.sys.Net, std.sys.
     }
     defer std.sys.SignalWatcher.close(watcher) ?? ()
     scope {
-        let pool = fork { std.tasks.par_for<u64>(Vec.from_fn(serve_WORKERS, |i: u64| -> u64 { i }), |i: u64| { serve_work() }) }
+        let pool = fork { std.tasks.par_for<u64>(Vec.from_fn(serve_WORKERS, |i: u64| -> u64 { i }), |_i: u64| { serve_work() }) }
         let code: u8 = serve_listen(listener, watcher)
         DaemonCtl.close()
         std.tasks.Task.join_ok(move pool)
@@ -74,7 +74,7 @@ priv fn serve_listen(listener: std.os.Fd, watcher: std.sys.SignalWatcher) -> u8 
     try {
         http.serve_on_signals(listener, watcher, http.ServeOptions {
             tick_ms: std.Option.Some(serve_TICK_MS)
-        }, |ms: u64| -> http.TickAction {
+        }, |_ms: u64| -> http.TickAction {
             DaemonCtl.tick(daemon_now_ms())
             http.TickAction.Continue
         })?
@@ -210,8 +210,11 @@ pub layer DaemonSourcesLive: DaemonSources needs { std.sys.Fs, std.sys.Process, 
     }
 
     fn machine() -> (f64, u64) {
-        let text: str = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-        // An unreadable load counts as a full machine.
+        // An unreadable load counts as a full machine, so an empty reading parses to 1000.
+        let read: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/loadavg")?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        let text: str = read ?? ""
         let load: f64 = std.num.parse_f64(text[0..(text.find(" ") ?? 0u64)]) ?? 1000.0
         let cmd: std.sys.Command = std.sys.command("pgrep")
         for arg in ["-fc", "^opencode run -m opendesign/"] { std.sys.arg(mut cmd, arg) }
