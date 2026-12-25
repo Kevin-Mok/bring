@@ -21,6 +21,7 @@ priv const API_STOP: u32 = 9u32
 priv const API_BRAIN: u32 = 10u32
 priv const API_APPROVE: u32 = 11u32
 priv const API_PAUSE: u32 = 12u32
+priv const API_READ: u32 = 13u32
 
 /// A new ID: `{"id":"..."}`.
 @derive(std.Json)
@@ -29,6 +30,14 @@ priv struct ApiId { id: str }
 /// `POST /v1/chat {project,text}`.
 @derive(std.Json)
 priv struct ApiChat { project: str, text: str }
+
+/// A refused call: `{"error":"..."}`.
+@derive(std.Json)
+priv struct ApiError { error: str }
+
+/// `POST /v1/read {chat}`.
+@derive(std.Json)
+priv struct ApiChatRef { chat: str }
 
 /// `POST /v1/title {chat,title}`.
 @derive(std.Json)
@@ -77,6 +86,8 @@ priv fn api_ct_eq(a: str, b: str) -> bool {
 priv fn api_role(req: http.Request, agent: str, owner: str) -> ApiRole {
     match req.bearer() {
         .Some(tok) => {
+            // An empty token file must not let an empty token in.
+            if tok.is_empty() { return .Nobody }
             let is_owner: bool = api_ct_eq(tok, owner)
             let is_agent: bool = api_ct_eq(tok, agent)
             if is_owner { return .Owner }
@@ -113,8 +124,8 @@ priv fn api_do(c: Cmd) -> http.Response needs { Core } {
     let id: str = try {
         Core.send(c)?
     } catch {
-        CmdError.NotFound { .. } => return http.Response.status(404u16),
-        CmdError.Invalid { .. } => return http.Response.status(422u16),
+        CmdError.NotFound { what } => return http.Response.json(404u16, ApiError { error: "not found: $what" }),
+        CmdError.Invalid { why } => return http.Response.json(422u16, ApiError { error: why }),
     }
     http.Response.json(200u16, ApiId { id })
 }
@@ -126,6 +137,7 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
         b.add(http.Method.Post, "/v1/chat", API_CHAT)?
         b.add(http.Method.Post, "/v1/title", API_TITLE)?
         b.add(http.Method.Post, "/v1/archive", API_ARCHIVE)?
+        b.add(http.Method.Post, "/v1/read", API_READ)?
         b.add(http.Method.Post, "/v1/note", API_NOTE)?
         b.add(http.Method.Post, "/v1/say", API_SAY)?
         b.add(http.Method.Post, "/v1/task", API_TASK)?
@@ -147,7 +159,7 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
             return http.Response.status(413u16)
         }
         let rid: u32 = req.route_id()
-        let owner_call: bool = rid == API_ARCHIVE || rid == API_BRAIN || rid == API_APPROVE || rid == API_PAUSE
+        let owner_call: bool = rid == API_ARCHIVE || rid == API_READ || rid == API_BRAIN || rid == API_APPROVE || rid == API_PAUSE
         if owner_call && !(role is .Owner) {
             return http.Response.status(403u16)
         }
@@ -182,6 +194,14 @@ pub layer Api(agent: str, owner: str): http.App needs { Core } {
                 http.Answered { answer } => return answer,
             }
             return api_do(Cmd.Archive { chat: body.chat, on: body.on })
+        }
+        if rid == API_READ {
+            let body: ApiChatRef = try {
+                req.json<ApiChatRef>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Read { chat: body.chat })
         }
         if rid == API_NOTE {
             let body: ApiNote = try {

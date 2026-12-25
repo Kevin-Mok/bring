@@ -143,6 +143,7 @@ test "every route refuses a call with no token and with a wrong token" {
             (http.Method.Post, "/v1/chat"),
             (http.Method.Post, "/v1/title"),
             (http.Method.Post, "/v1/archive"),
+            (http.Method.Post, "/v1/read"),
             (http.Method.Post, "/v1/note"),
             (http.Method.Post, "/v1/say"),
             (http.Method.Post, "/v1/task"),
@@ -333,9 +334,9 @@ test "an unknown task answers 404" {
 test "an invalid command answers 422" {
     provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
         ApiFakeCtl.set_mode(2u64)
-        assert api_tests_req(
-            http.Method.Post, "/v1/note", "agent-1", "{\"text\":\"hi\"}"
-        )?.status == 422u16
+        let r = api_tests_req(http.Method.Post, "/v1/note", "agent-1", "{\"text\":\"hi\"}")?
+        assert r.status == 422u16
+        assert api_tests_body(r) == "{\"error\":\"no check command\"}"
     }
 }
 
@@ -357,5 +358,20 @@ test "a wrong method answers 405" {
         let r: http.ClientResponse = api_tests_req(http.Method.Delete, "/v1/state", "owner-1", "")?
         assert r.status == 405u16
         assert r.header("allow") is .Some(_)
+    }
+}
+
+test "only the owner marks a chat read" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(.Post, "/v1/read", "agent-1", "{\"chat\":\"c1\"}")?.status == 403u16
+        assert api_tests_req(.Post, "/v1/read", "owner-1", "{\"chat\":\"c1\"}")?.status == 200u16
+        assert ApiFakeCtl.last().contains("Read")
+    }
+}
+
+test "an empty token never matches an empty token file" {
+    provide { ApiFakeCore, Api("", ""), http.Call.Loopback } {
+        let req = http.ClientRequest.new(.Get, "http://local.test/v1/state").with_header("Authorization", "Bearer ")?
+        assert http.Call.execute(req)?.status == 401u16
     }
 }

@@ -7,6 +7,8 @@ pub enum Cmd {
     NewChat { project: str, text: str }
     Title { chat: str, title: str }
     Archive { chat: str, on: bool }
+    /// The owner has seen the chat.
+    Read { chat: str }
     Note { text: str }
     Say { chat: str, text: str }
     AddTask { chat: str, project: str, title: str, brief: str, check: str }
