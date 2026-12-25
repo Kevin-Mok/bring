@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Puts the bring daemon on the tailnet at https://<host>:8443 and prints the phone link with a QR code.
+# Only port 8443 is touched, so the existing 443 serve stays alone.
+# usage: scripts/phone [--off | --dry-run | --plain | -h]
+set -euo pipefail
+
+prog=scripts/phone
+port=8443
+backend=http://127.0.0.1:7410
+tailscale=${BRING_TAILSCALE:-tailscale}
+qrencode=${BRING_QRENCODE:-qrencode}
+off=0 dry_run=0 plain=0
+
+usage() {
+  cat <<EOF
+usage: $prog [--off | --dry-run | --plain | -h]
+
+  (no flag)  Serve $backend on https port $port and print the phone link and QR.
+  --off      Remove only port $port. Leaves the 443 serve alone.
+  --dry-run  Print what would run, without changing Tailscale.
+  --plain    ASCII only: no emoji, ASCII QR.
+  -h, --help Show this help.
+
+Environment: BRING_TAILSCALE, BRING_QRENCODE override the commands.
+Exit: 0 done, 1 failed, 2 bad usage.
+
+Example:
+  scripts/phone
+  scripts/phone --off
+EOF
+}
+
+die() { printf '%s\n' "error: $*" >&2; exit 1; }
+bad_usage() { printf '%s\n' "error: $1" >&2; usage >&2; exit 2; }
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"
+}
+
+# Tailscale refuses serve config to a non-operator even when the CLI works.
+denied_hint() {
+  printf '%s\n' "error: Tailscale refuses serve config for this user." >&2
+  printf '%s\n' "Run this once, then retry: sudo tailscale set --operator=$USER" >&2
+}
+
+show_serve_denied() {
+  if grep -q 'serve config denied' <<<"$1"; then
+    denied_hint
+  else
+    printf '%s\n' "error: tailscale serve failed: $1" >&2
+  fi
+  exit 1
+}
+
+host_name() {
+  local host
+  host=$("$tailscale" status --json 2>/dev/null | jq -r '.Self.DNSName // empty' 2>/dev/null || true)
+  host=${host%.}
+  [ -n "$host" ] || die "Tailscale is not connected: run tailscale up"
+  printf '%s\n' "$host"
+}
+
+printed_link() {
+  local url=$1 type=UTF8 head="📱 bring is on your phone" scan="Scan to open:"
+  if [ "$plain" -eq 1 ]; then
+    type=ASCII head="bring is on your phone" scan="scan to open:"
+  fi
+  printf '%s\n%s\n%s\n' "$head" "$url" "$scan"
+  "$qrencode" -t "$type" -m 1 -o - "$url" || die "qrencode failed"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --off) off=1 ;;
+    --dry-run) dry_run=1 ;;
+    --plain) plain=1 ;;
+    --) shift; break ;;
+    -*) bad_usage "unknown option $1 (try --help)" ;;
+    *) break ;;
+  esac
+  shift
+done
+[ $# -eq 0 ] || bad_usage "unexpected argument: $1"
+
+need "$tailscale" "install Tailscale: https://tailscale.com/download"
+[ "$off" -eq 1 ] || need "$qrencode" "install qrencode: sudo apt install qrencode"
+command -v jq >/dev/null 2>&1 || die "jq is not installed (sudo apt install jq)"
+
+if [ "$off" -eq 1 ]; then
+  cmd=("$tailscale" serve --https="$port" off)
+  if [ "$dry_run" -eq 1 ]; then
+    printf '%s\n' "dry run: would remove https port $port with: ${cmd[*]}"
+    exit 0
+  fi
+  rc=0 out=$("${cmd[@]}" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # Removing an absent handler is the desired end state, so that is success.
+    if grep -q 'handler does not exist' <<<"$out"; then
+      printf '%s\n' "port $port was already off"
+      exit 0
+    fi
+    show_serve_denied "$out"
+  fi
+  printf '%s\n' "removed https port $port; other ports unchanged"
+  exit 0
+fi
+
+host=$(host_name)
+url="https://$host:$port"
+cmd=("$tailscale" serve --bg --https="$port" "$backend")
+if [ "$dry_run" -eq 1 ]; then
+  printf '%s\n' "dry run: would serve $backend on https port $port with: ${cmd[*]}"
+  printed_link "$url"
+  exit 0
+fi
+rc=0 out=$("${cmd[@]}" 2>&1) || rc=$?
+if [ "$rc" -ne 0 ]; then
+  show_serve_denied "$out"
+fi
+printed_link "$url"
+printf '%s\n' "Point the phone camera at the QR, or type the link above."
