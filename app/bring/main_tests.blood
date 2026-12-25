@@ -25,3 +25,36 @@ test "main wants colour only on a terminal without NO_COLOR" {
     assert !main_wants_color(false, false)
     assert !main_wants_color(false, true)
 }
+
+/// The resolved ports, or a stand-in that fails every expectation, so a test reads them once.
+/// A `str` failure cannot be `?`d in a test, and a refusal belongs in the invalid case below.
+priv fn main_test_ports(raw: Option<str>) -> MainPorts {
+    match main_ports(raw) {
+        .Ok(p) => p,
+        .Err(_) => MainPorts { port: 0u16, base: "refused" },
+    }
+}
+
+test "BRING_PORT picks one port for the clients and the server, and defaults to 7410" {
+    let plain: MainPorts = main_test_ports(Option.None)
+    assert plain.port == 7410u16
+    assert plain.base == "http://127.0.0.1:7410"
+    let isolated: MainPorts = main_test_ports(Option.Some("7419"))
+    assert isolated.port == 7419u16
+    assert isolated.base == "http://127.0.0.1:7419"
+    // The server's port and the clients' base are one value, and it stays on loopback.
+    assert isolated.base.ends_with(":${isolated.port}")
+    assert isolated.base.starts_with("http://127.0.0.1:")
+}
+
+test "an invalid BRING_PORT is refused before anything binds or builds a client" {
+    let bad: Vec<str> = ["", "0", "70000", "7410x", "-1", "port"]
+    for raw in bad {
+        let why: str = match main_ports(Option.Some(raw.clone())) {
+            .Ok(_) => "",
+            .Err(reason) => reason.clone(),
+        }
+        // An accepted value leaves this empty; a refusal names the setting and what it needs.
+        assert why.contains("BRING_PORT")
+    }
+}

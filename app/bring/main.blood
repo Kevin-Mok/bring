@@ -1,10 +1,29 @@
 /// Entry point. The card `tui-join` fills it in.
 namespace bring
 
-/// The daemon's loopback address and port. Keep them in one place, because the phone link and the
+/// The daemon's default loopback port. Keep it in one place, because the phone link and the
 /// service file both assume 7410.
 priv const MAIN_PORT: u16 = 7410u16
-priv const MAIN_BASE: str = "http://127.0.0.1:7410"
+
+/// One resolved port for the server and for every client, and the base the clients reach it at.
+/// `BRING_PORT` sets both, so an isolated daemon's clients follow it without a second setting.
+pub struct MainPorts { port: u16, base: str }
+
+/// `BRING_PORT`, or 7410 when it is unset. Anything but 1..65535 is refused with the reason,
+/// before anything binds or builds a client.
+pub fn main_ports(raw: Option<str>) -> std.Result<MainPorts, str> {
+    let .Some(text) = raw else {
+        return .Ok(MainPorts { port: MAIN_PORT, base: main_base(MAIN_PORT) })
+    }
+    let port: u16 = try { std.num.parse_u16(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("BRING_PORT must be a port number, not \"$text\""),
+    }
+    if port == 0u16 { return .Err("BRING_PORT must be between 1 and 65535, not \"$text\"") }
+    .Ok(MainPorts { port: port, base: main_base(port) })
+}
+
+/// The loopback base for `port`. The daemon never listens anywhere else.
+pub fn main_base(port: u16) -> str { "http://127.0.0.1:$port" }
 
 /// Where a command line goes before any work starts.
 @derive(Copy, Eq, Show)
@@ -36,6 +55,12 @@ pub fn main() -> u8 {
     } {
         let args: Vec<str> = std.os.args()
         let tty: bool = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        // The port is resolved first: a bad BRING_PORT must not bind or build a client.
+        let ports: MainPorts = match main_ports(std.sys.Env.var_non_empty("BRING_PORT")) {
+            .Ok(p) => p,
+            .Err(why) => return main_print(1u8, "", "bring: $why"),
+        }
+        let base: str = ports.base
         let home: str = std.sys.Env.var_non_empty("HOME") ?? ""
         let token: str = read_token(home)
         let no_color: bool = match std.sys.Env.var_non_empty("NO_COLOR") {
@@ -44,9 +69,9 @@ pub fn main() -> u8 {
         }
         let color: bool = main_wants_color(std.sys.Stdio.is_tty(1), no_color)
         match main_route(args, tty) {
-            MainRoute.Ui => return run_ui(MAIN_BASE, token),
+            MainRoute.Ui => return run_ui(base, token),
             MainRoute.Status => {
-                let (code, out, err) = run_command(["status"], MAIN_BASE, token, false)
+                let (code, out, err) = run_command(["status"], base, token, false)
                 return main_print(code, out, err)
             },
             MainRoute.Serve => {
@@ -55,11 +80,11 @@ pub fn main() -> u8 {
                     .Err(why) => return main_print(1u8, "", "bring serve: $why"),
                 }
                 provide { DaemonSourcesLive, Daemon(home.clone(), setup.projects.clone()), Api(setup.agent.clone(), setup.owner.clone()) } {
-                    return serve(MAIN_PORT)
+                    return serve(ports.port)
                 }
             },
             MainRoute.Command => {
-                let (code, out, err) = run_command(args, MAIN_BASE, token, color)
+                let (code, out, err) = run_command(args, base, token, color)
                 main_print(code, out, err)
             },
         }
