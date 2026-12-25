@@ -185,6 +185,9 @@ Early is a feature only if it is said out loud:
   loopback refusal and a second daemon.
 - Screenshots are real states of the phone page against fixture data, never a mockup, at 412 × 915
   and 1200 × 900. No terminal shot yet: it needs a built binary plus a fake-agent daemon at once.
+- GitHub's language bar still calls this *JavaScript*: Linguist has never heard of Blood, and new
+  languages are not in its list. The orchestrator is `core/`, `app/bring/` and `app/gui/`; the JS
+  is the phone page's one module.
 - Only `127.0.0.1` is ever listened on. No account, no telemetry, no cloud: remote access is the
   tailnet link above, not a public port.
 
