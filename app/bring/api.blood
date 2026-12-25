@@ -1,9 +1,250 @@
 /// Answers HTTP requests.
 /// The card `http-api` in plans/bring.md holds the full contract.
+///
+/// Every call needs `Authorization: Bearer TOKEN`. The owner token opens every call; the agent
+/// token opens the shared calls and gets `403` on an owner call. Answers are JSON; a body over
+/// 1 MiB is `413`, a body that is not the expected JSON is `422`, and `CmdError.NotFound` is
+/// `404`. `POST /v1/chat` and `POST /v1/task` answer `{"id":"..."}`.
 namespace bring
 
-pub layer Api(agent: str, owner: str): http.App needs { Core } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { () }
+priv const API_MAX_BODY: u64 = 1_048_576u64
 
-    fn handle(mut req: http.Request) -> http.Response { http.Response.status(501) }
+priv const API_STATE: u32 = 1u32
+priv const API_EVENTS: u32 = 2u32
+priv const API_CHAT: u32 = 3u32
+priv const API_TITLE: u32 = 4u32
+priv const API_ARCHIVE: u32 = 5u32
+priv const API_NOTE: u32 = 6u32
+priv const API_SAY: u32 = 7u32
+priv const API_TASK: u32 = 8u32
+priv const API_STOP: u32 = 9u32
+priv const API_BRAIN: u32 = 10u32
+priv const API_APPROVE: u32 = 11u32
+priv const API_PAUSE: u32 = 12u32
+
+/// A new ID: `{"id":"..."}`.
+@derive(std.Json)
+priv struct ApiId { id: str }
+
+/// `POST /v1/chat {project,text}`.
+@derive(std.Json)
+priv struct ApiChat { project: str, text: str }
+
+/// `POST /v1/title {chat,title}`.
+@derive(std.Json)
+priv struct ApiTitle { chat: str, title: str }
+
+/// `POST /v1/archive {chat,on}`.
+@derive(std.Json)
+priv struct ApiArchive { chat: str, on: bool }
+
+/// `POST /v1/note {text}`.
+@derive(std.Json)
+priv struct ApiNote { text: str }
+
+/// `POST /v1/say {chat,text}`.
+@derive(std.Json)
+priv struct ApiSay { chat: str, text: str }
+
+/// `POST /v1/task {chat,project,title,brief,check}`.
+@derive(std.Json)
+priv struct ApiTask { chat: str, project: str, title: str, brief: str, check: str }
+
+/// `POST /v1/stop {task}` and `POST /v1/approve {task}`.
+@derive(std.Json)
+priv struct ApiTaskRef { task: str }
+
+/// `POST /v1/brain {chat,lane}`.
+@derive(std.Json)
+priv struct ApiBrain { chat: str, lane: bringcore.Lane }
+
+/// `POST /v1/pause {on}`.
+@derive(Copy, std.Json)
+priv struct ApiPause { on: bool }
+
+/// Who holds the token: the owner may call everything, the agent only the shared calls.
+@derive(Copy, Eq, Show)
+priv enum ApiRole { Owner, Agent, Nobody }
+
+/// Whether `a` and `b` hold the same bytes, without an early exit on content or length.
+priv fn api_ct_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
+/// The role `req`'s bearer token earns. Both tokens are compared on every call.
+priv fn api_role(req: http.Request, agent: str, owner: str) -> ApiRole {
+    match req.bearer() {
+        .Some(tok) => {
+            let is_owner: bool = api_ct_eq(tok, owner)
+            let is_agent: bool = api_ct_eq(tok, agent)
+            if is_owner { return .Owner }
+            if is_agent { return .Agent }
+            .Nobody
+        },
+        .None => .Nobody,
+    }
+}
+
+/// The `since` query value, or `0` when it is absent or not a number.
+priv fn api_since(raw: str) -> u64 {
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw)?
+    } catch {
+        http.QueryError.MalformedQuery { .. } | http.QueryError.MissingField { .. }
+            | http.QueryError.DuplicateField { .. } | http.QueryError.InvalidField { .. } => return 0u64,
+    }
+    for p in pairs {
+        if p.0 == "since" {
+            let n: u64 = try {
+                std.num.parse_u64(p.1)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return 0u64,
+            }
+            return n
+        }
+    }
+    0u64
+}
+
+/// Sends `c` and answers its new ID.
+priv fn api_do(c: Cmd) -> http.Response needs { Core } {
+    let id: str = try {
+        Core.send(c)?
+    } catch {
+        CmdError.NotFound { .. } => return http.Response.status(404u16),
+        CmdError.Invalid { .. } => return http.Response.status(422u16),
+    }
+    http.Response.json(200u16, ApiId { id })
+}
+
+pub layer Api(agent: str, owner: str): http.App needs { Core } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/state", API_STATE)?
+        b.add(http.Method.Get, "/v1/events", API_EVENTS)?
+        b.add(http.Method.Post, "/v1/chat", API_CHAT)?
+        b.add(http.Method.Post, "/v1/title", API_TITLE)?
+        b.add(http.Method.Post, "/v1/archive", API_ARCHIVE)?
+        b.add(http.Method.Post, "/v1/note", API_NOTE)?
+        b.add(http.Method.Post, "/v1/say", API_SAY)?
+        b.add(http.Method.Post, "/v1/task", API_TASK)?
+        b.add(http.Method.Post, "/v1/stop", API_STOP)?
+        b.add(http.Method.Post, "/v1/brain", API_BRAIN)?
+        b.add(http.Method.Post, "/v1/approve", API_APPROVE)?
+        b.add(http.Method.Post, "/v1/pause", API_PAUSE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let role: ApiRole = api_role(req, agent, owner)
+        if role is .Nobody {
+            return http.Response.status(401u16)
+        }
+        if req.body_bytes().len() > API_MAX_BODY {
+            return http.Response.status(413u16)
+        }
+        let rid: u32 = req.route_id()
+        let owner_call: bool = rid == API_ARCHIVE || rid == API_BRAIN || rid == API_APPROVE || rid == API_PAUSE
+        if owner_call && !(role is .Owner) {
+            return http.Response.status(403u16)
+        }
+        if rid == API_STATE {
+            return http.Response.json(200u16, Core.snapshot())
+        }
+        if rid == API_EVENTS {
+            let raw: str = std.bytes.to_str(req.query()) ?? ""
+            let since: u64 = api_since(raw)
+            return http.Response.json(200u16, Core.since(since))
+        }
+        if rid == API_CHAT {
+            let body: ApiChat = try {
+                req.json<ApiChat>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.NewChat { project: body.project, text: body.text })
+        }
+        if rid == API_TITLE {
+            let body: ApiTitle = try {
+                req.json<ApiTitle>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Title { chat: body.chat, title: body.title })
+        }
+        if rid == API_ARCHIVE {
+            let body: ApiArchive = try {
+                req.json<ApiArchive>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Archive { chat: body.chat, on: body.on })
+        }
+        if rid == API_NOTE {
+            let body: ApiNote = try {
+                req.json<ApiNote>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Note { text: body.text })
+        }
+        if rid == API_SAY {
+            let body: ApiSay = try {
+                req.json<ApiSay>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Say { chat: body.chat, text: body.text })
+        }
+        if rid == API_TASK {
+            let body: ApiTask = try {
+                req.json<ApiTask>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.AddTask {
+                chat: body.chat,
+                project: body.project,
+                title: body.title,
+                brief: body.brief,
+                check: body.check,
+            })
+        }
+        if rid == API_STOP {
+            let body: ApiTaskRef = try {
+                req.json<ApiTaskRef>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Stop { task: body.task })
+        }
+        if rid == API_BRAIN {
+            let body: ApiBrain = try {
+                req.json<ApiBrain>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.SetBrain { chat: body.chat, lane: body.lane })
+        }
+        if rid == API_APPROVE {
+            let body: ApiTaskRef = try {
+                req.json<ApiTaskRef>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Approve { task: body.task })
+        }
+        if rid == API_PAUSE {
+            let body: ApiPause = try {
+                req.json<ApiPause>()?
+            } catch {
+                http.Answered { answer } => return answer,
+            }
+            return api_do(Cmd.Pause { on: body.on })
+        }
+        http.Response.status(404u16)
+    }
 }

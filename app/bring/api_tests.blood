@@ -1,0 +1,361 @@
+/// Tests for the `http-api` card: every route, auth, limits and error codes, over
+/// `http.Call.Loopback` with a fake `Core`.
+namespace bring
+
+priv struct ApiFakeState {
+    cmds: Vec<str>,
+    sends: u64,
+    since: u64,
+    mode: u64,
+    snapshot_calls: u64,
+}
+
+priv service ApiFakeCtl {
+    fn last() -> str;
+    fn sends() -> u64;
+    fn since_arg() -> u64;
+    fn snapshot_calls() -> u64;
+    fn set_mode(m: u64);
+}
+
+/// What the API asked the daemon for, and how it must answer: mode `1` fails `NotFound`,
+/// mode `2` fails `Invalid`.
+priv layer ApiFakeCore: Core, ApiFakeCtl {
+    let st: std.sync.Shared<std.sync.Mutex<ApiFakeState>> = std.sync.Shared.new_mutex<ApiFakeState>(ApiFakeState {
+        cmds: Vec.new(),
+        sends: 0u64,
+        since: 0u64,
+        mode: 0u64,
+        snapshot_calls: 0u64,
+    })
+
+    fn send(c: Cmd) -> str fails { CmdError } {
+        let shown: str = std.text.show(c)
+        let mode: u64 = std.sync.Shared.with_mutex<ApiFakeState, u64>(st, |mut s: ApiFakeState| -> u64 {
+            s.cmds.push(shown.clone())
+            s.sends += 1u64
+            s.mode
+        })
+        if mode == 1u64 {
+            fail CmdError.NotFound { what: "task" }
+        }
+        if mode == 2u64 {
+            fail CmdError.Invalid { why: "no check command" }
+        }
+        "id-1"
+    }
+
+    fn snapshot() -> Snapshot {
+        std.sync.Shared.with_mutex<ApiFakeState, ()>(st, |mut s: ApiFakeState| {
+            s.snapshot_calls += 1u64
+        })
+        let notes: Vec<str> = ["keep it small"]
+        let lanes: Vec<bringcore.LaneQuota> = [bringcore.LaneQuota {
+            lane: bringcore.Lane.Claude,
+            status: bringcore.Status.UseNow,
+            five_hour_left: 1.0,
+            week_left: 2.0,
+            model: "sonnet",
+        }]
+        let projects: Vec<bringcore.Project> = [bringcore.Project {
+            name: "fondly",
+            path: "/home/example/fondly",
+            mode: bringcore.Mode.Local,
+            merge: bringcore.Merge.Ask,
+            autopilot: true,
+        }]
+        Snapshot {
+            state: bringcore.State { seq: 7u64, paused: true, notes: notes, chats: [], tasks: [] },
+            lanes: lanes,
+            projects: projects,
+        }
+    }
+
+    fn since(n: u64) -> Vec<bringcore.Event> {
+        std.sync.Shared.with_mutex<ApiFakeState, ()>(st, |mut s: ApiFakeState| {
+            s.since = n
+        })
+        let events: Vec<bringcore.Event> = [
+            bringcore.Event { seq: n + 1u64, at_ms: 1i64, kind: bringcore.Kind.UserSaid, chat: "c-1", task: "", text: "a" },
+            bringcore.Event { seq: n + 2u64, at_ms: 2i64, kind: bringcore.Kind.TurnDone, chat: "c-1", task: "", text: "b" },
+        ]
+        events
+    }
+
+    fn last() -> str {
+        std.sync.Shared.with_mutex<ApiFakeState, str>(st, |mut s: ApiFakeState| -> str {
+            if s.cmds.len() == 0u64 {
+                return ""
+            }
+            s.cmds[s.cmds.len() - 1u64].clone()
+        })
+    }
+
+    fn sends() -> u64 {
+        std.sync.Shared.with_mutex<ApiFakeState, u64>(st, |mut s: ApiFakeState| -> u64 { s.sends })
+    }
+
+    fn since_arg() -> u64 {
+        std.sync.Shared.with_mutex<ApiFakeState, u64>(st, |mut s: ApiFakeState| -> u64 { s.since })
+    }
+
+    fn snapshot_calls() -> u64 {
+        std.sync.Shared.with_mutex<ApiFakeState, u64>(st, |mut s: ApiFakeState| -> u64 { s.snapshot_calls })
+    }
+
+    fn set_mode(m: u64) {
+        std.sync.Shared.with_mutex<ApiFakeState, ()>(st, |mut s: ApiFakeState| { s.mode = m })
+    }
+}
+
+/// One in-memory request through the real HTTP/1.1 framing. An empty `auth` sends no token.
+priv fn api_tests_req(method: http.Method, target: str, auth: str, body: str)
+    -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let url: str = "http://local.test$target"
+    let req: http.ClientRequest = if auth.len() > 0u64 {
+        http.ClientRequest.new(method, url).with_bearer(auth)?
+    } else {
+        http.ClientRequest.new(method, url)
+    }
+    let sent: http.ClientRequest = if body.len() > 0u64 { req.with_json_body(body) } else { req }
+    http.Call.execute(sent)?
+}
+
+/// The response body as text, or empty when it is not UTF-8.
+priv fn api_tests_body(r: http.ClientResponse) -> str {
+    std.bytes.to_str(r.body.view_of()) ?? ""
+}
+
+/// `chunk` repeated `count` times.
+priv fn api_tests_repeat(chunk: str, count: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(chunk.len() * count)
+    for _ in 0u64..count {
+        b.push_str(chunk)
+    }
+    b.finish()
+}
+
+test "every route refuses a call with no token and with a wrong token" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let calls: Vec<(http.Method, str)> = [
+            (http.Method.Get, "/v1/state"),
+            (http.Method.Get, "/v1/events"),
+            (http.Method.Post, "/v1/chat"),
+            (http.Method.Post, "/v1/title"),
+            (http.Method.Post, "/v1/archive"),
+            (http.Method.Post, "/v1/note"),
+            (http.Method.Post, "/v1/say"),
+            (http.Method.Post, "/v1/task"),
+            (http.Method.Post, "/v1/stop"),
+            (http.Method.Post, "/v1/brain"),
+            (http.Method.Post, "/v1/approve"),
+            (http.Method.Post, "/v1/pause"),
+        ]
+        for call in calls {
+            assert api_tests_req(call.0, call.1, "", "")?.status == 401u16
+            assert api_tests_req(call.0, call.1, "not-a-token", "")?.status == 401u16
+        }
+        assert ApiFakeCtl.sends() == 0u64
+    }
+}
+
+test "state answers the whole snapshot for the owner token" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let r: http.ClientResponse = api_tests_req(http.Method.Get, "/v1/state", "owner-1", "")?
+        assert r.status == 200u16
+        assert r.header("content-type") is .Some(_)
+        let body: str = api_tests_body(r)
+        assert body.contains("\"seq\":7")
+        assert body.contains("\"paused\":true")
+        assert body.contains("\"model\":\"sonnet\"")
+        assert body.contains("\"name\":\"fondly\"")
+        let snap: Snapshot = r.json<Snapshot>()?
+        assert snap.lanes.len() == 1u64
+        assert snap.projects.len() == 1u64
+        assert ApiFakeCtl.snapshot_calls() == 1u64
+    }
+}
+
+test "state answers the agent token" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(http.Method.Get, "/v1/state", "agent-1", "")?.status == 200u16
+    }
+}
+
+test "events returns what since asked for" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let r: http.ClientResponse = api_tests_req(http.Method.Get, "/v1/events?since=4", "agent-1", "")?
+        assert r.status == 200u16
+        let body: str = api_tests_body(r)
+        assert body.contains("\"seq\":5")
+        assert body.contains("\"seq\":6")
+        assert ApiFakeCtl.since_arg() == 4u64
+    }
+}
+
+test "events without since starts at zero" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(http.Method.Get, "/v1/events", "owner-1", "")?.status == 200u16
+        assert ApiFakeCtl.since_arg() == 0u64
+    }
+}
+
+test "chat queues a new chat and returns its ID" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let r: http.ClientResponse = api_tests_req(
+            http.Method.Post, "/v1/chat", "agent-1", "{\"project\":\"fondly\",\"text\":\"hi\"}"
+        )?
+        assert r.status == 200u16
+        assert api_tests_body(r).contains("\"id\":\"id-1\"")
+        assert ApiFakeCtl.last() == std.text.show(Cmd.NewChat { project: "fondly", text: "hi" })
+    }
+}
+
+test "title renames a chat" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(
+            http.Method.Post, "/v1/title", "agent-1", "{\"chat\":\"c-1\",\"title\":\"Sidebar\"}"
+        )?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Title { chat: "c-1", title: "Sidebar" })
+    }
+}
+
+test "archive is owner only" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let body: str = "{\"chat\":\"c-1\",\"on\":true}"
+        let by_owner: http.ClientResponse = api_tests_req(http.Method.Post, "/v1/archive", "owner-1", body)?
+        assert by_owner.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Archive { chat: "c-1", on: true })
+        assert api_tests_req(http.Method.Post, "/v1/archive", "agent-1", body)?.status == 403u16
+        assert ApiFakeCtl.sends() == 1u64
+    }
+}
+
+test "note records a decision" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(
+            http.Method.Post, "/v1/note", "agent-1", "{\"text\":\"keep diffs small\"}"
+        )?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Note { text: "keep diffs small" })
+    }
+}
+
+test "say sends a message" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(
+            http.Method.Post, "/v1/say", "agent-1", "{\"chat\":\"c-1\",\"text\":\"status?\"}"
+        )?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Say { chat: "c-1", text: "status?" })
+    }
+}
+
+test "task queues every field and returns its ID" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let body: str = "{\"chat\":\"c-1\",\"project\":\"ranger-tui\",\"title\":\"fix help\",\"brief\":\"b\",\"check\":\"scripts/check\"}"
+        let r: http.ClientResponse = api_tests_req(http.Method.Post, "/v1/task", "agent-1", body)?
+        assert r.status == 200u16
+        assert api_tests_body(r).contains("\"id\":\"id-1\"")
+        assert ApiFakeCtl.last() == std.text.show(Cmd.AddTask {
+            chat: "c-1",
+            project: "ranger-tui",
+            title: "fix help",
+            brief: "b",
+            check: "scripts/check",
+        })
+    }
+}
+
+test "stop stops a task" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(
+            http.Method.Post, "/v1/stop", "agent-1", "{\"task\":\"t-9\"}"
+        )?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Stop { task: "t-9" })
+    }
+}
+
+test "brain switches only for the owner and decodes the lane" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let body: str = "{\"chat\":\"c-1\",\"lane\":\"Zai\"}"
+        assert api_tests_req(http.Method.Post, "/v1/brain", "owner-1", body)?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.SetBrain { chat: "c-1", lane: bringcore.Lane.Zai })
+        assert api_tests_req(http.Method.Post, "/v1/brain", "agent-1", body)?.status == 403u16
+        assert ApiFakeCtl.sends() == 1u64
+    }
+}
+
+test "approve is owner only" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let body: str = "{\"task\":\"t-9\"}"
+        assert api_tests_req(http.Method.Post, "/v1/approve", "owner-1", body)?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Approve { task: "t-9" })
+        assert api_tests_req(http.Method.Post, "/v1/approve", "agent-1", body)?.status == 403u16
+        assert ApiFakeCtl.sends() == 1u64
+    }
+}
+
+test "pause is owner only" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let body: str = "{\"on\":true}"
+        assert api_tests_req(http.Method.Post, "/v1/pause", "owner-1", body)?.status == 200u16
+        assert ApiFakeCtl.last() == std.text.show(Cmd.Pause { on: true })
+        assert api_tests_req(http.Method.Post, "/v1/pause", "agent-1", body)?.status == 403u16
+        assert ApiFakeCtl.sends() == 1u64
+    }
+}
+
+test "bad JSON answers 422 and reaches no command" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(http.Method.Post, "/v1/chat", "agent-1", "{not json")?.status == 422u16
+        assert api_tests_req(http.Method.Post, "/v1/say", "agent-1", "[]")?.status == 422u16
+        assert ApiFakeCtl.sends() == 0u64
+    }
+}
+
+test "an agent on an owner call answers 403 before reading the body" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        assert api_tests_req(http.Method.Post, "/v1/archive", "agent-1", "{not json")?.status == 403u16
+        assert api_tests_req(http.Method.Post, "/v1/pause", "agent-1", "[]")?.status == 403u16
+        assert ApiFakeCtl.sends() == 0u64
+    }
+}
+
+test "an unknown task answers 404" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        ApiFakeCtl.set_mode(1u64)
+        assert api_tests_req(
+            http.Method.Post, "/v1/stop", "agent-1", "{\"task\":\"missing\"}"
+        )?.status == 404u16
+        assert ApiFakeCtl.sends() == 1u64
+    }
+}
+
+test "an invalid command answers 422" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        ApiFakeCtl.set_mode(2u64)
+        assert api_tests_req(
+            http.Method.Post, "/v1/note", "agent-1", "{\"text\":\"hi\"}"
+        )?.status == 422u16
+    }
+}
+
+test "a body over 1 MiB answers 413 and reaches no command" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let filler: str = api_tests_repeat("x", 1_048_576u64)
+        let big: str = ""
+        big.push("{\"text\":\"")
+        big.push(filler)
+        big.push("\"}")
+        assert big.len() > 1_048_576u64
+        assert api_tests_req(http.Method.Post, "/v1/note", "owner-1", big)?.status == 413u16
+        assert ApiFakeCtl.sends() == 0u64
+    }
+}
+
+test "a wrong method answers 405" {
+    provide { ApiFakeCore, Api("agent-1", "owner-1"), http.Call.Loopback } {
+        let r: http.ClientResponse = api_tests_req(http.Method.Delete, "/v1/state", "owner-1", "")?
+        assert r.status == 405u16
+        assert r.header("allow") is .Some(_)
+    }
+}
