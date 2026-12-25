@@ -1,0 +1,199 @@
+/// Tests for `core/launch.blood`: the sandboxed command for one agent turn.
+namespace bringcore
+
+priv fn launch_arg_at(cmd: std.sys.Command, i: u64) -> str { cmd.args[i].clone() }
+
+/// The index of the first argument equal to `a`, or `None`.
+priv fn launch_find(cmd: std.sys.Command, a: str) -> Option<u64> {
+    for i in 0..cmd.args.len() {
+        if cmd.args[i] == a { return .Some(i) }
+    }
+    .None
+}
+
+priv fn launch_has(cmd: std.sys.Command, a: str) -> bool {
+    launch_find(cmd, a).is_some()
+}
+
+/// `a` is followed directly by `b` in the argument list.
+priv fn launch_pair_at(cmd: std.sys.Command, a: str, b: str) -> bool {
+    for i in 0..cmd.args.len() {
+        if cmd.args[i] == a && i + 1 < cmd.args.len() && cmd.args[i + 1] == b { return true }
+    }
+    false
+}
+
+priv fn launch_count(cmd: std.sys.Command, a: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..cmd.args.len() {
+        if cmd.args[i] == a { n += 1 }
+    }
+    n
+}
+
+priv fn launch_claude() -> Brain { Brain { lane: Lane.Claude, model: "sonnet", effort: "low" } }
+priv fn launch_codex() -> Brain { Brain { lane: Lane.Codex, model: "gpt-5.4", effort: "" } }
+priv fn launch_od() -> Brain { Brain { lane: Lane.Od, model: "opendesign/deepseek-v4.1-flash-eco", effort: "" } }
+priv fn launch_zai() -> Brain { Brain { lane: Lane.Zai, model: "zai-coding-plan/glm-5.4", effort: "low" } }
+priv fn launch_agy() -> Brain { Brain { lane: Lane.Agy, model: "gemini-helium-low", effort: "" } }
+
+priv fn launch_home() -> str { "/home/u" }
+
+priv fn launch_turn(b: Brain, worker: bool) -> std.sys.Command {
+    command(b, "do the thing", "", "/home/u/coding/proj", "/home/u/coding/proj/.git", launch_home(), worker)
+}
+
+test "the base sandbox flags" {
+    let cmd: std.sys.Command = launch_turn(launch_claude(), true)
+    assert cmd.program == "bwrap"
+    assert launch_has(cmd, "--die-with-parent")
+    assert launch_pair_at(cmd, "--ro-bind", "/")
+    assert launch_pair_at(cmd, "--dev", "/dev")
+    assert launch_pair_at(cmd, "--proc", "/proc")
+    assert launch_pair_at(cmd, "--tmpfs", "/tmp")
+    assert launch_pair_at(cmd, "--unsetenv", "SSH_AUTH_SOCK")
+}
+
+test "ssh keys, gh and the owner token are hidden" {
+    let cmd: std.sys.Command = launch_turn(launch_claude(), true)
+    assert launch_pair_at(cmd, "--tmpfs", "/home/u/.ssh")
+    assert launch_pair_at(cmd, "--tmpfs", "/home/u/.config/gh")
+    assert launch_pair_at(cmd, "--tmpfs", "/home/u/.local/state/bring/owner")
+}
+
+test "the docker and libvirt sockets are covered" {
+    let cmd: std.sys.Command = launch_turn(launch_claude(), true)
+    assert launch_pair_at(cmd, "--tmpfs", "/run")
+    assert launch_pair_at(cmd, "--tmpfs", "/run/user")
+    assert launch_pair_at(cmd, "--tmpfs", "/run/libvirt")
+}
+
+test "every lane can write its cache and its own state" {
+    let cache: str = "/home/u/.cache"
+    assert launch_pair_at(launch_turn(launch_codex(), true), "--bind-try", cache)
+    assert launch_pair_at(launch_turn(launch_od(), true), "--bind-try", cache)
+
+    let claude: std.sys.Command = launch_turn(launch_claude(), true)
+    assert launch_pair_at(claude, "--bind-try", "/home/u/.claude")
+    assert launch_pair_at(claude, "--bind-try", "/home/u/.claude.json")
+
+    let codex: std.sys.Command = launch_turn(launch_codex(), true)
+    assert launch_pair_at(codex, "--bind-try", "/home/u/.codex")
+
+    let od: std.sys.Command = launch_turn(launch_od(), true)
+    assert launch_pair_at(od, "--bind-try", "/home/u/.local/share/opencode")
+    assert launch_pair_at(od, "--bind-try", "/home/u/.local/state/opencode")
+
+    let agy: std.sys.Command = launch_turn(launch_agy(), true)
+    assert launch_pair_at(agy, "--bind-try", "/home/u/.gemini")
+}
+
+test "claude runs headless with its model and a resume" {
+    let cmd: std.sys.Command = command(launch_claude(), "hello", "sess-1", "/p", "/p/.git", launch_home(), true)
+    assert launch_has(cmd, "claude")
+    assert launch_has(cmd, "-p")
+    assert launch_pair_at(cmd, "--output-format", "stream-json")
+    assert launch_has(cmd, "--verbose")
+    assert launch_pair_at(cmd, "--model", "sonnet")
+    assert launch_pair_at(cmd, "--effort", "low")
+    assert launch_pair_at(cmd, "--permission-mode", "bypassPermissions")
+    assert launch_pair_at(cmd, "--resume", "sess-1")
+    assert launch_arg_at(cmd, cmd.args.len() - 1) == "hello"
+}
+
+test "a fresh chat starts a new claude session and skips an empty effort" {
+    let b: Brain = Brain { lane: Lane.Claude, model: "sonnet", effort: "" }
+    let cmd: std.sys.Command = command(b, "hello", "", "/p", "/p/.git", launch_home(), true)
+    assert !launch_has(cmd, "--resume")
+    assert !launch_has(cmd, "--effort")
+}
+
+test "codex runs headless and resumes with exec resume" {
+    let cmd: std.sys.Command = launch_turn(launch_codex(), true)
+    assert launch_has(cmd, "codex")
+    assert launch_pair_at(cmd, "--json", "-m")
+    assert launch_pair_at(cmd, "-m", "gpt-5.4")
+    assert launch_has(cmd, "--dangerously-bypass-approvals-and-sandbox")
+    assert launch_has(cmd, "--skip-git-repo-check")
+
+    let resuming: std.sys.Command = command(launch_codex(), "again", "th-1", "/p", "/p/.git", launch_home(), true)
+    assert launch_pair_at(resuming, "codex", "exec")
+    assert launch_pair_at(resuming, "exec", "resume")
+    assert launch_has(resuming, "th-1")
+    assert launch_pair_at(resuming, "--json", "-m")
+}
+
+test "an opencode lane is standalone, archived and gets its effort as a variant" {
+    let cmd: std.sys.Command = launch_turn(launch_zai(), true)
+    assert launch_pair_at(cmd, "opencode", "run")
+    assert launch_has(cmd, "--standalone")
+    assert launch_has(cmd, "--archived")
+    assert launch_has(cmd, "--auto")
+    assert launch_pair_at(cmd, "--format", "json")
+    assert launch_pair_at(cmd, "-m", "zai-coding-plan/glm-5.4#low")
+
+    let od: std.sys.Command = launch_turn(launch_od(), true)
+    assert launch_pair_at(od, "-m", "opendesign/deepseek-v4.1-flash-eco")
+
+    let resuming: std.sys.Command = command(launch_od(), "more", "sess-2", "/p", "/p/.git", launch_home(), true)
+    assert launch_pair_at(resuming, "--session", "sess-2")
+}
+
+test "agy runs headless with no fallback and ignores the session" {
+    let cmd: std.sys.Command = command(launch_agy(), "hello", "sess-3", "/p", "/p/.git", launch_home(), true)
+    assert launch_has(cmd, "agy-runner")
+    assert launch_pair_at(cmd, "--output-format", "stream-json")
+    assert launch_pair_at(cmd, "--model", "gemini-helium-low")
+    assert launch_has(cmd, "--no-fallback")
+    assert !launch_has(cmd, "sess-3")
+}
+
+test "a prompt full of shell characters stays one argument" {
+    let prompt: str = "it's a \"quote\" with $$HOME and; rm -rf /"
+    let cmd: std.sys.Command = command(launch_claude(), prompt, "", "/p", "/p/.git", launch_home(), true)
+    assert launch_count(cmd, prompt) == 1
+    assert launch_arg_at(cmd, cmd.args.len() - 1) == prompt
+    assert !launch_has(cmd, "sh")
+    assert !launch_has(cmd, "-c")
+}
+
+test "a prompt that starts with a dash goes after a separator" {
+    let cmd: std.sys.Command = command(launch_claude(), "--dangerous", "", "/p", "/p/.git", launch_home(), true)
+    assert launch_arg_at(cmd, cmd.args.len() - 2) == "--"
+    assert launch_arg_at(cmd, cmd.args.len() - 1) == "--dangerous"
+}
+
+test "a chat gets no writable project path and a worker does" {
+    let chat: std.sys.Command = command(launch_codex(), "hi", "", "/home/u/coding/proj", "/home/u/coding/proj/.git", launch_home(), false)
+    assert !launch_has(chat, "/home/u/coding/proj")
+    assert !launch_has(chat, "/home/u/coding/proj/.git")
+
+    let worker: std.sys.Command = launch_turn(launch_codex(), true)
+    assert launch_pair_at(worker, "--bind", "/home/u/coding/proj")
+    assert launch_pair_at(worker, "--bind", "/home/u/coding/proj/.git")
+}
+
+test "settings are bound read-only after the writable state" {
+    let claude: std.sys.Command = launch_turn(launch_claude(), true)
+    let claude_settings: Option<u64> = launch_find(claude, "/home/u/.claude/settings.json")
+    let claude_state: Option<u64> = launch_find(claude, "/home/u/.claude")
+    assert claude_state.is_some() && claude_settings.is_some()
+    if claude_settings is .Some(s) {
+        if claude_state is .Some(st) { assert s > st }
+    }
+    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/settings.json")
+    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/CLAUDE.md")
+    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/plugins")
+    assert launch_pair_at(claude, "--ro-bind-try", "/home/u/.claude/skills")
+
+    let codex: std.sys.Command = launch_turn(launch_codex(), true)
+    let codex_settings: Option<u64> = launch_find(codex, "/home/u/.codex/config.toml")
+    let codex_state: Option<u64> = launch_find(codex, "/home/u/.codex")
+    assert codex_state.is_some() && codex_settings.is_some()
+    if codex_settings is .Some(s) {
+        if codex_state is .Some(st) { assert s > st }
+    }
+    assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/config.toml")
+    assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/hooks.json")
+    assert launch_pair_at(codex, "--ro-bind-try", "/home/u/.codex/skills")
+}

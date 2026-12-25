@@ -2,4 +2,173 @@
 /// The card `launch-line` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command { std.sys.command("true") }
+/// Two arguments, in order.
+priv fn launch_two(mut cmd: std.sys.Command, a: str, b: str) {
+    std.sys.arg(mut cmd, a)
+    std.sys.arg(mut cmd, b)
+}
+
+/// A bind mount whose source and destination are the same path.
+priv fn launch_bind(mut cmd: std.sys.Command, flag: str, path: str) {
+    std.sys.arg(mut cmd, flag)
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, path)
+}
+
+/// A bind mount with a separate source, such as `/dev/null` over a socket.
+priv fn launch_bind_to(mut cmd: std.sys.Command, flag: str, src: str, dst: str) {
+    std.sys.arg(mut cmd, flag)
+    std.sys.arg(mut cmd, src)
+    std.sys.arg(mut cmd, dst)
+}
+
+/// A directory this lane's harness must write: its login, sessions and cache.
+priv fn launch_writable(b: Brain, home: str) -> Vec<str> {
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push(std.path.join(home, ".cache"))
+    if b.lane is Lane.Claude {
+        dirs.push(std.path.join(home, ".claude"))
+        dirs.push(std.path.join(home, ".claude.json"))
+    } else if b.lane is Lane.Codex {
+        dirs.push(std.path.join(home, ".codex"))
+    } else if b.lane is Lane.Agy {
+        dirs.push(std.path.join(home, ".gemini"))
+    } else {
+        dirs.push(std.path.join(home, ".local/share/opencode"))
+        dirs.push(std.path.join(home, ".local/state/opencode"))
+    }
+    dirs
+}
+
+/// The harness's own settings, hooks, plugins and skills. Bound back read-only after the
+/// writable state so an agent cannot change what runs outside the sandbox next time.
+priv fn launch_settings(b: Brain, home: str) -> Vec<str> {
+    let files: Vec<str> = Vec.new<str>()
+    if b.lane is Lane.Claude {
+        files.push(std.path.join(home, ".claude/settings.json"))
+        files.push(std.path.join(home, ".claude/CLAUDE.md"))
+        files.push(std.path.join(home, ".claude/plugins"))
+        files.push(std.path.join(home, ".claude/skills"))
+    } else if b.lane is Lane.Codex {
+        files.push(std.path.join(home, ".codex/config.toml"))
+        files.push(std.path.join(home, ".codex/hooks.json"))
+        files.push(std.path.join(home, ".codex/skills"))
+    }
+    files
+}
+
+/// The prompt as one argument. A leading dash would read as a flag, so a `--` goes before it.
+priv fn launch_prompt(mut cmd: std.sys.Command, prompt: str) {
+    if prompt.starts_with("-") {
+        std.sys.arg(mut cmd, "--")
+    }
+    std.sys.arg(mut cmd, prompt)
+}
+
+/// The harness and its flags for this lane, ending with the prompt.
+priv fn launch_agent(mut cmd: std.sys.Command, b: Brain, prompt: str, session: str) {
+    let fresh: bool = session.is_empty()
+    if b.lane is Lane.Claude {
+        std.sys.arg(mut cmd, "claude")
+        std.sys.arg(mut cmd, "-p")
+        launch_two(mut cmd, "--output-format", "stream-json")
+        std.sys.arg(mut cmd, "--verbose")
+        launch_two(mut cmd, "--model", b.model)
+        if !b.effort.is_empty() {
+            launch_two(mut cmd, "--effort", b.effort)
+        }
+        launch_two(mut cmd, "--permission-mode", "bypassPermissions")
+        if !fresh {
+            launch_two(mut cmd, "--resume", session)
+        }
+        launch_prompt(mut cmd, prompt)
+    } else if b.lane is Lane.Codex {
+        std.sys.arg(mut cmd, "codex")
+        std.sys.arg(mut cmd, "exec")
+        if !fresh {
+            std.sys.arg(mut cmd, "resume")
+        }
+        launch_two(mut cmd, "--json", "-m")
+        std.sys.arg(mut cmd, b.model)
+        std.sys.arg(mut cmd, "--dangerously-bypass-approvals-and-sandbox")
+        std.sys.arg(mut cmd, "--skip-git-repo-check")
+        if !fresh {
+            std.sys.arg(mut cmd, session)
+        }
+        launch_prompt(mut cmd, prompt)
+    } else if b.lane is Lane.Agy {
+        std.sys.arg(mut cmd, "agy-runner")
+        launch_two(mut cmd, "--output-format", "stream-json")
+        launch_two(mut cmd, "--model", b.model)
+        std.sys.arg(mut cmd, "--no-fallback")
+        // Agy has no resume: the session is ignored.
+        launch_prompt(mut cmd, prompt)
+    } else {
+        // Od, Zai, Free and Go all run the opencode CLI.
+        std.sys.arg(mut cmd, "opencode")
+        std.sys.arg(mut cmd, "run")
+        std.sys.arg(mut cmd, "--standalone")
+        std.sys.arg(mut cmd, "--archived")
+        std.sys.arg(mut cmd, "--auto")
+        launch_two(mut cmd, "--format", "json")
+        launch_two(mut cmd, "-m", launch_model_of(b))
+        if !fresh {
+            launch_two(mut cmd, "--session", session)
+        }
+        launch_prompt(mut cmd, prompt)
+    }
+}
+
+/// `model#effort` when an effort names a variant, else the bare model.
+priv fn launch_model_of(b: Brain) -> str {
+    if b.effort.is_empty() { return b.model.clone() }
+    let model: str = b.model.clone()
+    model.push("#")
+    model.push(b.effort)
+    model
+}
+
+pub fn command(b: Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("bwrap")
+    std.sys.arg(mut cmd, "--die-with-parent")
+    launch_bind(mut cmd, "--ro-bind", "/")
+    launch_bind(mut cmd, "--dev", "/dev")
+    launch_bind(mut cmd, "--proc", "/proc")
+    launch_bind(mut cmd, "--tmpfs", "/tmp")
+    // A tmpfs over `/run` covers the Docker socket, libvirt and the SSH agent's socket
+    // directory in one step that works whether or not libvirt is installed.
+    launch_bind(mut cmd, "--tmpfs", "/run")
+    launch_bind(mut cmd, "--tmpfs", "/run/user")
+    // The card asks for libvirt and Docker to be covered by name too. Inside the `/run`
+    // tmpfs both paths are writable, so they cannot fail on a machine that lacks them.
+    launch_bind(mut cmd, "--tmpfs", "/run/libvirt")
+    launch_bind_to(mut cmd, "--ro-bind-try", "/dev/null", "/run/docker.sock")
+    // Keys, the GitHub login and the owner token are not the agent's to read or use.
+    launch_bind(mut cmd, "--tmpfs", std.path.join(home, ".ssh"))
+    launch_bind(mut cmd, "--tmpfs", std.path.join(home, ".config/gh"))
+    launch_bind(mut cmd, "--tmpfs", std.path.join(home, ".local/state/bring/owner"))
+    launch_two(mut cmd, "--unsetenv", "SSH_AUTH_SOCK")
+
+    let writable: Vec<str> = launch_writable(b, home)
+    for i in 0..writable.len() {
+        launch_bind(mut cmd, "--bind-try", writable[i])
+    }
+    let settings: Vec<str> = launch_settings(b, home)
+    for i in 0..settings.len() {
+        launch_bind(mut cmd, "--ro-bind-try", settings[i])
+    }
+
+    // A worker owns its worktree and the repo's `.git`; a chat owns nothing.
+    if worker && !cwd.is_empty() {
+        launch_bind(mut cmd, "--bind", cwd)
+    }
+    if worker && !git_dir.is_empty() {
+        launch_bind(mut cmd, "--bind", git_dir)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+
+    launch_agent(mut cmd, b, prompt, session)
+    cmd
+}
