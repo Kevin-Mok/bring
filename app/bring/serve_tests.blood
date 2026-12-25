@@ -1,0 +1,100 @@
+/// Tests for `app/bring/serve.blood`: token files, `read_token` and the projects file.
+/// No listener is started; `serve` itself runs only on a real machine.
+namespace bring
+
+test "serve makes both tokens 0600 in a 0700 owner folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-serve-tokens")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        let made: std.Result<(str, str), str> = daemon_serve_tokens(home.clone())
+        let pair: (str, str) = match made { .Ok(v) => v, .Err(why) => { assert false; ("", "") } }
+        assert pair.0.len == 64u64
+        assert pair.1.len == 64u64
+        let agent: str = std.path.join(daemon_state_dir(home.clone()), "agent.token")
+        let owner: str = std.path.join(daemon_state_dir(home.clone()), "owner/token")
+        let am: u16 = std.sys.Fs.lstat(agent)?.mode
+        let om: u16 = std.sys.Fs.lstat(owner)?.mode
+        let dm: u16 = std.sys.Fs.lstat(std.path.join(daemon_state_dir(home), "owner"))?.mode
+        assert (am & 0o777u16) == 0o600u16
+        assert (om & 0o777u16) == 0o600u16
+        assert (dm & 0o777u16) == 0o700u16
+    }
+}
+
+test "read_token prefers the owner token" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Fixed } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-serve-read")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        let made: std.Result<(str, str), str> = daemon_serve_tokens(home.clone())
+        let pair: (str, str) = match made { .Ok(v) => v, .Err(_) => ("", "") }
+        let owner_path: str = std.path.join(daemon_state_dir(home.clone()), "owner/token")
+        let _ = (try std.sys.write_text(owner_path.clone(), "the-owner-token"))
+        let got: str = read_token(home.clone())
+        assert got == "the-owner-token"
+        assert pair.0.len == 64u64
+    }
+}
+
+test "a home without tokens reads as an empty token" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-serve-empty")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        let _ = (try std.sys.Fs.make_dir_all(daemon_state_dir(home.clone())))
+        assert read_token(home.clone()) == ""
+    }
+}
+
+test "a missing projects file means no projects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-serve-noprojects")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        let _ = (try std.sys.Fs.make_dir_all(std.path.join(home.clone(), ".config/bring")))
+        let list: std.Result<Vec<bringcore.Project>, str> = daemon_serve_projects(home.clone())
+        match list {
+            .Ok(v) => assert v.len() == 0u64,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "a broken projects file stops the start with its reason" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-serve-badprojects")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        let config: str = std.path.join(home.clone(), ".config/bring")
+        let _ = (try std.sys.Fs.make_dir_all(config.clone()))
+        let _ = (try std.sys.write_text(std.path.join(config.clone(), "projects.json"), "{not json"))
+        let list: std.Result<Vec<bringcore.Project>, str> = daemon_serve_projects(home.clone())
+        match list {
+            .Ok(_) => assert false,
+            .Err(why) => assert why.contains("JSON"),
+        }
+    }
+}
+
+test "the projects file round-trips through JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-serve-projects")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = std.r#test.TempDir.path(d)
+        let config: str = std.path.join(home.clone(), ".config/bring")
+        let _ = (try std.sys.Fs.make_dir_all(config.clone()))
+        let p: bringcore.Project = bringcore.Project { name: "demo", path: "/tmp/demo", mode: bringcore.Mode.Local, merge: bringcore.Merge.Ask, autopilot: true }
+        let list: Vec<bringcore.Project> = [p]
+        let _ = (try std.sys.write_text(std.path.join(config.clone(), "projects.json"), std.json.encode(list)))
+        let read: std.Result<Vec<bringcore.Project>, str> = daemon_serve_projects(home.clone())
+        match read {
+            .Ok(v) => {
+                assert v.len() == 1u64
+                assert v[0].name == "demo"
+                assert v[0].path == "/tmp/demo"
+            },
+            .Err(_) => assert false,
+        }
+    }
+}

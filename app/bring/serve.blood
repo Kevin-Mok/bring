@@ -2,8 +2,224 @@
 /// The card `daemon-loop` in plans/bring.md holds the full contract.
 namespace bring
 
+/// `serve` wrote a token the owner can read.
+priv const serve_TOKEN_BYTES: u64 = 32u64
+/// How often the listen loop looks for due work.
+priv const serve_TICK_MS: u64 = 1_000u64
+/// Ten tasks, five chats, a merge, a quota poll and a launch decision, all at once.
+priv const serve_WORKERS: u64 = 18u64
+priv const serve_NAP_MS: i64 = 100i64
+
+/// What `main` needs before it can provide the daemon. Fails with the reason to print.
+pub struct ServeSetup { agent: str, owner: str, projects: Vec<bringcore.Project> }
+
+pub fn serve_setup(home: str) -> std.Result<ServeSetup, str> needs { std.sys.Fs, std.sys.Random } {
+    let (agent, owner): (str, str) = match daemon_serve_tokens(home) {
+        .Ok(v) => v,
+        .Err(why) => return .Err(why.clone()),
+    }
+    match daemon_serve_projects(home) {
+        .Ok(projects) => .Ok(ServeSetup { agent: agent, owner: owner, projects: projects }),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
 /// Serves on 127.0.0.1:`port` until SIGINT or SIGTERM. Returns the exit code.
-pub fn serve(home: str, port: u16) -> u8 { 1 }
+pub fn serve(port: u16) -> u8 needs { http.App, DaemonCtl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc } {
+    // The port comes first: a second daemon must not touch the first one's log.
+    let listener: std.os.Fd = try {
+        http.listen(port)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.os.eprint("bring serve: port $port is taken; is bring already running?\n") ?? ()
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close(move listener) ?? ()
+    let refused: str = try {
+        let _ = DaemonCtl.start()?
+        ""
+    } catch {
+        CmdError.NotFound { what } => what.clone(),
+        CmdError.Invalid { why } => why.clone(),
+    }
+    if !refused.is_empty() {
+        std.os.eprint("bring serve: $refused\n") ?? ()
+        return 1u8
+    }
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    defer std.sys.SignalWatcher.close(watcher) ?? ()
+    scope {
+        let pool = fork { std.tasks.par_for<u64>(Vec.from_fn(serve_WORKERS, |i: u64| -> u64 { i }), |_i: u64| { serve_work() }) }
+        let code: u8 = serve_listen(listener, watcher)
+        DaemonCtl.close()
+        std.tasks.Task.join_ok(move pool)
+        code
+    }
+}
+
+/// One worker thread: runs jobs until the daemon closes.
+priv fn serve_work() needs { DaemonCtl, std.sys.Clock } {
+    while !DaemonCtl.closing() {
+        if !DaemonCtl.work() { std.sys.Clock.sleep(std.time.millis(serve_NAP_MS)) }
+    }
+}
+
+/// Answers requests until SIGINT or SIGTERM.
+priv fn serve_listen(listener: std.os.Fd, watcher: std.sys.SignalWatcher) -> u8 needs { http.App, DaemonCtl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    try {
+        http.serve_on_signals(listener, watcher, http.ServeOptions {
+            tick_ms: std.Option.Some(serve_TICK_MS)
+        }, |_ms: u64| -> http.TickAction {
+            DaemonCtl.tick(daemon_now_ms())
+            http.TickAction.Continue
+        })?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.os.eprint("bring serve: the listener failed\n") ?? ()
+            1u8
+        },
+        _ => {
+            std.os.eprint("bring serve: the routes did not compile\n") ?? ()
+            1u8
+        },
+    }
+}
 
 /// The owner token when it can be read, else the agent token, else empty.
-pub fn read_token(home: str) -> str needs { std.sys.Fs } { "" }
+pub fn read_token(home: str) -> str needs { std.sys.Fs } {
+    let owner: str = std.path.join(daemon_state_dir(home.clone()), "owner/token")
+    let agent: str = std.path.join(daemon_state_dir(home.clone()), "agent.token")
+    let yes: bool = try { std.sys.Fs.exists(owner.clone())? } catch { std.sys.IoError { .. } => false }
+    if yes { return serve_read(owner) ?? "" }
+    let has: bool = try { std.sys.Fs.exists(agent.clone())? } catch { std.sys.IoError { .. } => false }
+    if !has { return "" }
+    serve_read(agent) ?? ""
+}
+
+/// An unreadable token is no token; `read_token` turns the failure into an empty one.
+priv fn serve_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 4096u64)?
+    std.bytes.Bytes.into_str_lossy(move raw).trim().clone()
+}
+
+/// The agent and owner tokens, made if missing. Both live in 0600 files; `owner/` is 0700.
+priv fn daemon_serve_tokens(home: str) -> std.Result<(str, str), str> needs { std.sys.Fs, std.sys.Random } {
+    let dir: str = daemon_state_dir(home.clone())
+    let owner_dir: str = std.path.join(dir.clone(), "owner")
+    let made: std.Result<(), std.sys.IoError> = try {
+        let _ = std.sys.Fs.make_dir_all(dir.clone())?
+        let _ = std.sys.Fs.create_dir_mode(owner_dir.clone(), 0o700u32)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if made is .Err(_) {
+        // A second daemon may already have made the folder; only an unusable one is fatal.
+        let usable: bool = try { std.sys.Fs.exists(owner_dir.clone())? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !usable { return .Err("cannot make the state folder") }
+    }
+    let agent_path: str = std.path.join(dir.clone(), "agent.token")
+    let owner_path: str = std.path.join(owner_dir.clone(), "token")
+    let made_agent: std.Result<(), std.sys.IoError> = serve_make_token(agent_path.clone())
+    let made_owner: std.Result<(), std.sys.IoError> = serve_make_token(owner_path.clone())
+    match made_agent {
+        .Err(_) => return .Err("cannot make the agent token"),
+        .Ok(_) => (),
+    }
+    match made_owner {
+        .Err(_) => return .Err("cannot make the owner token"),
+        .Ok(_) => (),
+    }
+    let agent: str = serve_read(agent_path) ?? ""
+    let owner: str = serve_read(owner_path) ?? ""
+    if agent.len < 64u64 || owner.len < 64u64 {
+        return .Err("a token file is unreadable")
+    }
+    .Ok((agent, owner))
+}
+
+/// One 32-byte token in hex, created only when the file is missing.
+priv fn serve_make_token(path: str) -> std.Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Random } {
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists { return .Ok(()) }
+    let raw: Vec<u8> = try { std.sys.Random.bytes(serve_TOKEN_BYTES)? } catch { std.os.Errno { .. } => return .Err(std.sys.io(std.sys.IoKind.Denied, path)) }
+    let hex: std.bytes.Bytes = std.bytes.Bytes.new()
+    for b in raw {
+        hex.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    let text: str = std.bytes.Bytes.into_str_lossy(move hex)
+    let f: std.sys.AtomicFile = try { std.sys.AtomicFile.create(path.clone(), 0o600u32)? } catch { e => return .Err(e) }
+    let wrote: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.AtomicFile.write_all(f, std.bytes.of_str(text.clone()).view_of())?) } catch { e => .Err(e) }
+    if wrote is .Err(_) {
+        std.sys.AtomicFile.abort(f)
+        return .Err(std.sys.io(std.sys.IoKind.Denied, path))
+    }
+    let done: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.AtomicFile.commit(f)?) } catch { e => .Err(e) }
+    if done is .Err(_) { return .Err(std.sys.io(std.sys.IoKind.Denied, path)) }
+    .Ok(())
+}
+
+/// A missing projects file means no projects. A broken one stops the start with its reason.
+priv fn daemon_serve_projects(home: str) -> std.Result<Vec<bringcore.Project>, str> needs { std.sys.Fs } {
+    let path: str = daemon_projects_path(home)
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read the projects file"),
+    }
+    if !exists { return .Ok(Vec.new()) }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read the projects file"),
+        std.Malformed { .. } => return .Err("the projects file is not text"),
+    }
+    let list: Vec<bringcore.Project> = try { std.json.decode<Vec<bringcore.Project>>(text)? } catch {
+        std.json.Bad { .. } => return .Err("the projects file is not valid JSON"),
+    }
+    .Ok(list)
+}
+
+/// What a real agent and a real check need: the launch line, `sh -c` in a sandbox, quotarev.
+pub layer DaemonSourcesLive: DaemonSources needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn command(b: bringcore.Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
+        bringcore.command(b, prompt, session, cwd, git_dir, home, worker)
+    }
+
+    fn check(check: str, cwd: str, git_dir: str, home: str) -> std.sys.Command {
+        bringcore.check_command(check, cwd, git_dir, home)
+    }
+
+    fn quota() -> str {
+        let cmd: std.sys.Command = std.sys.command("timeout")
+        std.sys.arg(mut cmd, "20")
+        std.sys.arg(mut cmd, "quotarev")
+        std.sys.arg(mut cmd, "--json")
+        let out: std.Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .Err(std.sys.io(std.sys.IoKind.Denied, "quotarev")) }
+        match out {
+            .Ok(o) => match o.status {
+                std.sys.Exit.Code { code: 0u8 } => o.stdout.clone(),
+                _ => "",
+            },
+            .Err(_) => "",
+        }
+    }
+
+    fn machine() -> (f64, u64) {
+        // An unreadable load counts as a full machine, so an empty reading parses to 1000.
+        let read: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/loadavg")?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        let text: str = read ?? ""
+        let load: f64 = std.num.parse_f64(text[0..(text.find(" ") ?? 0u64)]) ?? 1000.0
+        let cmd: std.sys.Command = std.sys.command("pgrep")
+        for arg in ["-fc", "^opencode run -m opendesign/"] { std.sys.arg(mut cmd, arg) }
+        let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+        let count: u64 = if out is .Some(o) { std.text.parse_u64(o.stdout.trim()) ?? 0u64 } else { 0u64 }
+        (load, count)
+    }
+}

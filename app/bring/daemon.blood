@@ -1,3 +1,380 @@
-/// The daemon: owns the state, starts agents and answers `Core`.
+/// The daemon: owns the state and answers `Core`. `work.blood` does everything slow.
 /// The card `daemon-loop` in plans/bring.md holds the full contract.
 namespace bring
+
+/// Milliseconds: a lane's rest after it ran out, between quotarev polls, and between launch decisions.
+priv const daemon_REST_MS: i64 = 900_000i64
+priv const daemon_QUOTA_MS: i64 = 30_000i64
+priv const daemon_ENGINE_MS: i64 = 5_000i64
+/// Chat turns at once, so workers always find a free thread.
+priv const daemon_CHATS: u64 = 5u64
+/// A prompt is one argument, and Linux limits those.
+priv const daemon_BRIEF_MAX: u64 = 24_000u64
+
+/// One slow thing for a worker thread.
+priv enum DaemonJob {
+    Chat { chat: str }
+    Task { task: str, brain: bringcore.Brain }
+    Approve { task: str, project: str }
+    Engine
+    Quota
+}
+
+/// `state` and `log` come from the event log. The rest is lost on a restart, and may be.
+priv struct DaemonState {
+    state: bringcore.State = bringcore.State {}
+    log: Vec<bringcore.Event> = []
+    projects: Vec<bringcore.Project> = []
+    lanes: Vec<bringcore.LaneQuota> = []
+    quota_ms: i64 = 0
+    quota_try_ms: i64 = 0
+    engine_ms: i64 = 0
+    last_ask_ms: i64 = 0
+    rests: Vec<(bringcore.Lane, i64)> = []
+    started: bool = false
+    closing: bool = false
+    jobs: Vec<DaemonJob> = []
+    /// Chats with a turn queued or running, so one chat never has two.
+    turning: Vec<str> = []
+    chats_running: u64 = 0
+    /// Per chat, the last message its session was given.
+    given: Vec<(str, u64)> = []
+    /// Planning chats, archived when their turn ends.
+    planning: Vec<str> = []
+    /// Tasks waiting for or in a merge, and the projects being merged into.
+    approving: Vec<str> = []
+    landing: Vec<str> = []
+    /// Events a worker thread could not write to the log, so a full disk is not silent.
+    dropped: u64 = 0u64
+}
+
+/// What the daemon needs from the outside world, so a test can answer with a shell script.
+priv shareable service DaemonSources {
+    /// The command that runs one agent turn.
+    fn command(b: bringcore.Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command;
+    /// The command that runs one task's check in its worktree.
+    fn check(check: str, cwd: str, git_dir: str, home: str) -> std.sys.Command;
+    /// `quotarev --json`, or empty when it failed.
+    fn quota() -> str;
+    /// The 1-minute load, and every eco worker on the machine, ours included.
+    fn machine() -> (f64, u64);
+}
+
+/// The daemon's own controls, for `serve` and for tests.
+priv shareable service DaemonCtl {
+    /// Loads the log, replays it and requeues what a crash left running. Returns the last seq.
+    fn start() -> u64 fails { CmdError };
+    /// Queues a quota poll and a launch decision when they are due. Never waits.
+    fn tick(now_ms: i64);
+    /// Runs one queued job to its end. False when none was ready.
+    fn work() -> bool;
+    /// Stops every turn and lets the worker threads go.
+    fn close();
+    fn closing() -> bool;
+}
+
+pub layer Daemon(user_home: str, projects: Vec<bringcore.Project>): Core, DaemonCtl needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, DaemonSources } {
+    let st: std.sync.Shared<std.sync.Mutex<DaemonState>> = daemon_open(projects)
+    let home: str = daemon_copy(user_home)
+
+    fn send(c: Cmd) -> str fails { CmdError } {
+        daemon_send(st, daemon_state_dir(home.clone()), home.clone(), c)?
+    }
+
+    fn snapshot() -> Snapshot {
+        let now: i64 = daemon_now_ms()
+        std.sync.Shared.with_mutex<DaemonState, Snapshot>(st, |mut d: DaemonState| -> Snapshot {
+            Snapshot { state: d.state.clone(), lanes: with_rests(d.lanes, d.rests, now), projects: d.projects.clone() }
+        })
+    }
+
+    fn since(n: u64) -> Vec<bringcore.Event> {
+        std.sync.Shared.with_mutex<DaemonState, Vec<bringcore.Event>>(st, |mut d: DaemonState| -> Vec<bringcore.Event> { daemon_since(d.log, n) })
+    }
+
+    fn start() -> u64 fails { CmdError } {
+        daemon_start(st, daemon_state_dir(home.clone()), daemon_now_ms())?
+    }
+
+    fn tick(now_ms: i64) {
+        std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+            if now_ms - d.quota_try_ms >= daemon_QUOTA_MS {
+                d.quota_try_ms = now_ms
+                d.jobs.push(.Quota)
+            }
+            if now_ms - d.engine_ms >= daemon_ENGINE_MS {
+                d.engine_ms = now_ms
+                d.jobs.push(.Engine)
+            }
+        })
+    }
+
+    fn work() -> bool { work_one(st, daemon_state_dir(home.clone()), home.clone()) }
+
+    fn close() { std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| { d.closing = true }) }
+
+    fn closing() -> bool { std.sync.Shared.with_mutex<DaemonState, bool>(st, |mut d: DaemonState| -> bool { d.closing }) }
+}
+
+priv fn daemon_open(projects: Vec<bringcore.Project>) -> std.sync.Shared<std.sync.Mutex<DaemonState>> {
+    std.sync.Shared.new_mutex<DaemonState>(DaemonState { projects: projects.clone() })
+}
+
+/// An owned string for a layer field; a layer body may only step through calls.
+priv fn daemon_copy(s: str) -> str { s.clone() }
+
+/// The project file every chat and `serve` read.
+priv fn daemon_projects_path(home: str) -> str { std.path.join(home, ".config/bring/projects.json") }
+
+/// Wall time: event times and task time limits must survive a restart.
+priv fn daemon_now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000i64 }
+
+priv fn daemon_state_dir(home: str) -> str { std.path.join(home, ".local/state/bring") }
+
+priv fn daemon_send(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, home: str, c: Cmd) -> str needs { std.sys.Fs, std.sys.Clock } fails { CmdError } {
+    let now: i64 = daemon_now_ms()
+    match c {
+        .NewChat { project, text } => {
+            if text.trim().is_empty() { fail CmdError.Invalid { why: "a chat needs a message" } }
+            return std.sync.Shared.with_mutex<DaemonState, str>(st, |mut d: DaemonState| -> str {
+                if !project.is_empty() { let _ = daemon_project(d, project)? }
+                daemon_new_chat(mut d, dir, project, text, .None, now)?
+            })
+        },
+        .Say { chat, text } => {
+            if text.trim().is_empty() { fail CmdError.Invalid { why: "the message is empty" } }
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+                daemon_need_chat(d, chat)?
+                daemon_put(mut d, dir, .UserSaid, chat, "", text, now)?
+                daemon_queue_chat(mut d, chat)
+            })
+        },
+        .Title { chat, title } => daemon_chat_event(st, dir, .ChatTitled, chat, title, now)?,
+        .Archive { chat, on } => daemon_chat_event(st, dir, if on { .ChatArchived } else { .ChatRestored }, chat, "", now)?,
+        .Read { chat } => daemon_chat_event(st, dir, .ChatRead, chat, "", now)?,
+        .Note { text } => {
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| { daemon_put(mut d, dir, .NoteAdded, "", "", text, now)? })
+        },
+        .AddTask { chat, project, title, brief, check } => {
+            return daemon_add_task(st, dir, bringcore.Task { id: "", chat: chat.clone(), project: project.clone(), title: title.clone(), brief: brief.clone(), check: check.clone() }, now)?
+        },
+        .Stop { task } => {
+            // A running turn sees that its task has ended and stops itself.
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+                let t: bringcore.Task = daemon_task(d, task)?
+                if t.state == .Merged { fail CmdError.Invalid { why: "task $task is already merged" } }
+                if d.approving.contains(task) { fail CmdError.Invalid { why: "task $task is being merged" } }
+                daemon_put(mut d, dir, .TaskStopped, "", task, "stopped", now)?
+            })
+        },
+        .SetBrain { chat, lane } => {
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+                daemon_need_chat(d, chat)?
+                let brain: bringcore.Brain = daemon_brain_for(d.lanes, lane)?
+                daemon_put(mut d, dir, .BrainSet, chat, "", std.json.encode(brain), now)?
+            })
+        },
+        .Approve { task } => {
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+                let t: bringcore.Task = daemon_task(d, task)?
+                if t.state != .Ready { fail CmdError.Invalid { why: "task $task is not ready" } }
+                let _ = daemon_project(d, t.project)?
+                daemon_queue_merge(mut d, t)
+            })
+        },
+        .Pause { on } => {
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| { daemon_put(mut d, dir, if on { .Paused } else { .Resumed }, "", "", "", now)? })
+        },
+        .AddProject { project } => daemon_add_project(st, home, project)?,
+        .RemoveProject { name } => {
+            std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+                let _ = daemon_project(d, name)?
+                let kept: Vec<bringcore.Project> = d.projects.filter { p => p.name != name }
+                daemon_save_projects(home, kept)?
+                d.projects = kept
+            })
+        },
+    }
+    ""
+}
+
+/// Loads the log and replays it, then ends what the last daemon left running.
+priv fn daemon_start(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, now_ms: i64) -> u64 needs { std.sys.Fs } fails { CmdError } {
+    let events: Vec<bringcore.Event> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        bringcore.load(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail CmdError.Invalid { why: "cannot read the event log in $dir" },
+        bringcore.Refused { why } => fail CmdError.Invalid { why: why.clone() },
+    }
+    std.sync.Shared.with_mutex<DaemonState, u64>(st, |mut d: DaemonState| -> u64 {
+        if d.started { return d.state.seq }
+        d.state = bringcore.replay(events)
+        d.log = events.clone()
+        // A restart must not ask for new work each time.
+        for e in events {
+            if e.kind == .ChatTitled && e.text == work_PLANNING { d.last_ask_ms = e.at_ms }
+        }
+        for t in d.state.tasks.clone() {
+            if t.state == .Running || t.state == .Checking { daemon_put(mut d, dir, .TaskRequeued, "", t.id, "", now_ms)? }
+        }
+        for c in d.state.chats.clone() {
+            if c.busy { daemon_put(mut d, dir, .TurnFailed, c.id, "", "the daemon restarted during this turn", now_ms)? }
+        }
+        d.started = true
+        d.state.seq
+    })
+}
+
+/// The only way anything changes: number the event, write it, then fold it in. If the write
+/// fails, nothing changed. The folder is made first, so a client can write before `start`.
+priv fn daemon_put(mut d: DaemonState, dir: str, kind: bringcore.Kind, chat: str, task: str, text: str, at_ms: i64) needs { std.sys.Fs } fails { CmdError } {
+    let e: bringcore.Event = bringcore.Event { seq: d.state.seq + 1u64, at_ms: at_ms, kind: kind, chat: chat.clone(), task: task.clone(), text: text.clone() }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        bringcore.append(dir, e)?
+    } catch {
+        std.sys.IoError { .. } => fail CmdError.Invalid { why: "cannot write the event log" },
+    }
+    bringcore.apply(mut d.state, e)
+    d.log.push(e)
+}
+
+/// `daemon_put` for a worker thread, which has no caller to return the failure to, so it
+/// counts the lost event and carries on.
+priv fn daemon_try_put(mut d: DaemonState, dir: str, kind: bringcore.Kind, chat: str, task: str, text: str, at_ms: i64) needs { std.sys.Fs } {
+    try { daemon_put(mut d, dir, kind, chat, task, text, at_ms)? } catch {
+        CmdError.NotFound { .. } | CmdError.Invalid { .. } => {
+            d.dropped += 1u64
+            ()
+        },
+    }
+}
+
+/// The oldest 500 events after `n`, so a client that fell behind catches up without a gap.
+priv fn daemon_since(log: Vec<bringcore.Event>, n: u64) -> Vec<bringcore.Event> {
+    let from: u64 = log.len()
+    while from > 0u64 && log[from - 1u64].seq > n { from -= 1u64 }
+    log.slice(from, std.num.min(from + 500u64, log.len()))
+}
+
+priv fn daemon_chat_at(s: bringcore.State, id: str) -> Option<u64> {
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn daemon_need_chat(d: DaemonState, id: str) fails { CmdError } {
+    if daemon_chat_at(d.state, id).is_none() { fail CmdError.NotFound { what: "chat $id" } }
+}
+
+priv fn daemon_task(d: DaemonState, id: str) -> bringcore.Task fails { CmdError } {
+    for i in 0..d.state.tasks.len() {
+        if d.state.tasks[i].id == id { return d.state.tasks[i].clone() }
+    }
+    fail CmdError.NotFound { what: "task $id" }
+}
+
+priv fn daemon_project(d: DaemonState, name: str) -> bringcore.Project fails { CmdError } {
+    for i in 0..d.projects.len() {
+        if d.projects[i].name == name { return d.projects[i].clone() }
+    }
+    fail CmdError.NotFound { what: "project $name" }
+}
+
+priv fn daemon_chat_event(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, kind: bringcore.Kind, chat: str, text: str, now: i64) needs { std.sys.Fs } fails { CmdError } {
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        daemon_need_chat(d, chat)?
+        daemon_put(mut d, dir, kind, chat, "", text, now)?
+    })
+}
+
+/// Makes a chat, gives it its first message and queues its turn. Its ID holds an event number,
+/// so a restarted daemon cannot repeat one.
+priv fn daemon_new_chat(mut d: DaemonState, dir: str, project: str, text: str, brain: Option<bringcore.Brain>, now: i64) -> str needs { std.sys.Fs } fails { CmdError } {
+    let id: str = "c-${d.state.seq + 1u64}"
+    daemon_put(mut d, dir, .ChatMade, id, "", project, now)?
+    if brain is .Some(b) { daemon_put(mut d, dir, .BrainSet, id, "", std.json.encode(b), now)? }
+    daemon_put(mut d, dir, .UserSaid, id, "", text, now)?
+    daemon_queue_chat(mut d, id)
+    id
+}
+
+/// A chat with a turn already under way gets its next one when that ends.
+priv fn daemon_queue_chat(mut d: DaemonState, chat: str) {
+    if d.turning.contains(chat) { return }
+    d.turning.push(chat.clone())
+    d.jobs.push(.Chat { chat: chat.clone() })
+}
+
+priv fn daemon_queue_merge(mut d: DaemonState, t: bringcore.Task) {
+    if d.approving.contains(t.id) { return }
+    d.approving.push(t.id.clone())
+    d.jobs.push(.Approve { task: t.id.clone(), project: t.project.clone() })
+}
+
+/// Adds a task only when its result can be checked. A task without a chat is the owner's own.
+priv fn daemon_add_task(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, dir: str, given: bringcore.Task, now_ms: i64) -> str needs { std.sys.Fs } fails { CmdError } {
+    if given.check.trim().is_empty() { fail CmdError.Invalid { why: "a task needs a check command" } }
+    if given.title.trim().is_empty() || given.brief.trim().is_empty() { fail CmdError.Invalid { why: "a task needs a title and a brief" } }
+    if given.brief.len() > daemon_BRIEF_MAX { fail CmdError.Invalid { why: "a brief may have 24,000 bytes at most" } }
+    if given.project == "personal-context" { fail CmdError.Invalid { why: "personal-context never runs agents" } }
+    std.sync.Shared.with_mutex<DaemonState, str>(st, |mut d: DaemonState| -> str {
+        let _ = daemon_project(d, given.project)?
+        if !given.chat.is_empty() { daemon_need_chat(d, given.chat)? }
+        let t: bringcore.Task = given.clone()
+        t.id = "t-${d.state.seq + 1u64}"
+        daemon_put(mut d, dir, .TaskAdded, t.chat, t.id, std.json.encode(t), now_ms)?
+        t.id.clone()
+    })
+}
+
+/// The brain a lane runs with. Codex uses the model quotarev reports.
+priv fn daemon_brain_for(lanes: Vec<bringcore.LaneQuota>, lane: bringcore.Lane) -> bringcore.Brain fails { CmdError } {
+    let model: str = match lane {
+        .Agy => fail CmdError.Invalid { why: "agy cannot log in inside the sandbox" },
+        .Od => "opendesign/deepseek-v4.1-flash-eco",
+        .Codex => {
+            let found: str = ""
+            for i in 0..lanes.len() {
+                if lanes[i].lane == .Codex { found = lanes[i].model.clone() }
+            }
+            if found.is_empty() { fail CmdError.Invalid { why: "quotarev has not named a Codex model yet" } }
+            found
+        },
+        .Zai => "zai-coding-plan/glm-5.4",
+        .Free => "opencode/deepseek-v4.1-flash-free",
+        .Claude => "sonnet",
+        .Go => "opencode-go/deepseek-v4.1-flash",
+    }
+    bringcore.Brain { lane: lane, model: model, effort: if lane == .Zai || lane == .Claude { "low" } else { "" } }
+}
+
+/// A project is an absolute folder with its own `.git`; a linked worktree's `.git` is a file.
+priv fn daemon_add_project(st: std.sync.Shared<std.sync.Mutex<DaemonState>>, home: str, p: bringcore.Project) needs { std.sys.Fs } fails { CmdError } {
+    if p.name.trim().is_empty() { fail CmdError.Invalid { why: "a project needs a name" } }
+    if !p.path.starts_with("/") { fail CmdError.Invalid { why: "a project path must be absolute" } }
+    let real: str = try { std.path.resolve(p.path)? } catch { std.sys.IoError { .. } => fail CmdError.Invalid { why: "no folder at ${p.path}" } }
+    if p.name == "personal-context" || real.contains("personal-context") { fail CmdError.Invalid { why: "personal-context never runs agents" } }
+    let has_git: bool = try { std.sys.Fs.exists(std.path.join(real, ".git/HEAD"))? } catch { std.sys.IoError { .. } => false }
+    if !has_git { fail CmdError.Invalid { why: "${p.path} is not the main folder of a Git repository" } }
+    std.sync.Shared.with_mutex<DaemonState, ()>(st, |mut d: DaemonState| {
+        let kept: Vec<bringcore.Project> = d.projects.filter { x => x.name != p.name }
+        let added: bringcore.Project = p.clone()
+        added.path = real.clone()
+        kept.push(added)
+        daemon_save_projects(home, kept)?
+        d.projects = kept
+    })
+}
+
+priv fn daemon_save_projects(home: str, list: Vec<bringcore.Project>) needs { std.sys.Fs } fails { CmdError } {
+    let json: str = std.json.encode(list)
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(home, ".config/bring"))?
+        std.sys.Fs.write_atomic(daemon_projects_path(home), std.bytes.of_str(json).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CmdError.Invalid { why: "cannot write the projects file" },
+    }
+}

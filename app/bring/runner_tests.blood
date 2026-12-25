@@ -34,6 +34,16 @@ priv fn runner_test_summary(xs: Vec<Said>) -> (u64, bool, str) {
     (terms, last_term, failed)
 }
 
+/// Waits until `path` appears, so a test waits on the child itself instead of sleeping.
+/// True when it appeared before ten seconds passed.
+priv fn runner_t_wait_for(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Fs.exists(path) ?? false { return true }
+    }
+    std.sys.Fs.exists(path) ?? false
+}
+
 /// Waits for `pid` to stop existing, so a SIGKILL that lands a moment late still counts.
 priv fn runner_test_gone(pid: u64) -> bool needs { std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     loop (turn: u64 = 0u64) {
@@ -151,16 +161,20 @@ test "a turn already stopped spawns nothing" {
 }
 
 test "stop sends SIGTERM and ends a cooperative turn well before the grace runs out" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-runner-term")?
+        defer { std.r#test.TempDir.close_quiet(move d) }
+        let marker: str = std.r#test.TempDir.join(d, "started")?
         let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
         let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
         let began: u64 = std.sys.Clock.now()
         let joined = scope {
             let worker = fork {
-                std.tasks.sleep(std.time.millis(200i64))?
+                // Wait for the child to start, then ask it to stop while it runs.
+                let _ = runner_t_wait_for(marker.clone())
                 stop.store(true, std.sync.Ordering.SeqCst)
             }
-            run_turn("turn-eight", .Claude, runner_test_sh("trap 'exit 0' TERM; while :; do sleep 0.05; done"), stop, ch)
+            run_turn("turn-eight", .Claude, runner_test_sh("touch '$marker'; trap 'exit 0' TERM; while :; do sleep 0.05; done"), stop, ch)
             std.tasks.Task.join(move worker)
         }
         let spent: u64 = std.sys.Clock.now() - began
@@ -184,7 +198,8 @@ test "a child that ignores SIGTERM is killed as a group after the grace" {
         let began: u64 = std.sys.Clock.now()
         let joined = scope {
             let worker = fork {
-                std.tasks.sleep(std.time.millis(200i64))?
+                // Wait for the child's pidfile, then ask it to stop while it runs.
+                let _ = runner_t_wait_for(pidfile.clone())
                 stop.store(true, std.sync.Ordering.SeqCst)
             }
             run_turn("turn-nine", .Claude, runner_test_sh("sleep 60 & echo $$! > '$pidfile'; trap '' TERM; while :; do sleep 0.05; done"), stop, ch)

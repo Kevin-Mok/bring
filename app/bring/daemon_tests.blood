@@ -1,0 +1,820 @@
+/// Tests for `app/bring/daemon.blood`. Every folder is a `TempDir`; agents are `/bin/sh`
+/// scripts replaying the recorded fixtures, and git is the only real external program.
+namespace bring
+
+/// Fake agent output: 0 the lane's fixture, 2 the same after two seconds, 3 a rate-limit failure,
+/// 4 the fixture without a commit. A worker commits one change. Each prompt goes to `home/prompts`.
+priv layer DaemonSourcesFake(mode: u64): DaemonSources {
+    fn command(b: bringcore.Brain, prompt: str, session: str, cwd: str, git_dir: str, home: str, worker: bool) -> std.sys.Command {
+        let script: str = daemon_t_script(mode, b.lane)
+        if worker && mode != 4u64 { script = "echo x >> '$cwd/a.txt'; git -C '$cwd' -c user.name=w -c user.email=w@w commit -qam work; $script" }
+        let cmd: std.sys.Command = daemon_t_sh("printf '%s\\n=====\\n' \"$$1\" >> '$home/prompts'; $script")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, prompt)
+        cmd
+    }
+
+    fn check(check: str, cwd: str, git_dir: str, home: str) -> std.sys.Command { daemon_t_sh("exec 2>&1; cd '$cwd'; $check") }
+
+    fn machine() -> (f64, u64) { (0.0, 0u64) }
+
+    fn quota() -> str {
+        r#"{"schema_version":3,"lanes":[{"provider":"zai","available":true,"status":"USE NOW","windows":[{"id":"five_hour","remaining_pct":100}]},{"provider":"opendesign","available":true,"status":"ON PACE","model":"opendesign/deepseek-v4.1-flash-eco"}],"free_pool":{"status":"FREE","model":"opencode/deepseek-v4.1-flash-free"}}"#
+    }
+}
+
+priv fn daemon_t_sh(script: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+/// Runs queued jobs until none is left, on this thread.
+priv fn daemon_t_run() needs { DaemonCtl } {
+    while DaemonCtl.work() {}
+}
+
+/// One autopilot round: a quota poll, a launch decision, then everything they start.
+priv fn daemon_t_round(at: i64) needs { DaemonCtl } {
+    // The rounds of one test are given times five seconds apart or more, so each is due.
+    DaemonCtl.tick(at * 60_000i64)
+    daemon_t_run()
+}
+
+priv fn daemon_t_script(mode: u64, lane: bringcore.Lane) -> str {
+    if mode == 3u64 {
+        if lane is .Claude { return "printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"429 rate limit\"}'" }
+        return "printf '%s\\n' '{\"type\":\"error\",\"error\":{\"message\":\"429 rate limit\"}}'"
+    }
+    let cat: str = if lane is .Claude { "cat tests/fixtures/claude.jsonl" } else { "cat tests/fixtures/opencode.jsonl" }
+    if mode == 2u64 { "sleep 2; $cat" } else { cat }
+}
+
+priv fn daemon_t_login(home: str) needs { std.sys.Fs } {
+    let dir: str = std.path.join(home, ".claude")
+    let _ = (try std.sys.Fs.make_dir_all(dir.clone()))
+    let body: str = "{\"claudeAiOauth\":{\"expiresAt\":9999999999999,\"refreshToken\":\"r\"}}"
+    let _ = (try std.sys.write_text(std.path.join(dir, ".credentials.json"), body))
+}
+
+priv fn daemon_t_git(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=bring")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=bring@localhost")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.Process.run_status(cmd) ?? std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "git" }
+}
+
+priv fn daemon_t_repo(base: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let repo: str = std.path.join(base, "repo")
+    let _ = (try std.sys.Fs.make_dir_all(repo.clone()))
+    let _ = daemon_t_git(repo.clone(), ["init", "-q", "-b", "main"])
+    let _ = (try std.sys.write_text(std.path.join(repo.clone(), "a.txt"), "one\n"))
+    let _ = daemon_t_git(repo.clone(), ["add", "-A"])
+    let _ = daemon_t_git(repo.clone(), ["commit", "-q", "-m", "base"])
+    repo
+}
+
+priv fn daemon_t_project(repo: str, name: str) -> bringcore.Project {
+    bringcore.Project { name: name.clone(), path: repo.clone(), mode: bringcore.Mode.Local, merge: bringcore.Merge.Ask, autopilot: true }
+}
+
+priv fn daemon_t_task(id: str, chat: str, project: str, title: str, check: str) -> bringcore.Task {
+    bringcore.Task {
+        id: id.clone()
+        chat: chat.clone()
+        project: project.clone()
+        title: title.clone()
+        brief: "Do it."
+        check: check.clone()
+    }
+}
+
+priv fn daemon_t_seed(dir: str, es: Vec<bringcore.Event>) needs { std.sys.Fs } {
+    let n: u64 = 0u64
+    for e in es {
+        n += 1u64
+        let at: i64 = e.at_ms
+        let with_seq: bringcore.Event = bringcore.Event {
+            seq: n
+            at_ms: at
+            kind: e.kind
+            chat: e.chat.clone()
+            task: e.task.clone()
+            text: e.text.clone()
+        }
+        let _ = (try bringcore.append(dir, with_seq))
+    }
+}
+
+/// Waits until `path` appears, so a test waits on what the agent did instead of sleeping.
+/// True when it appeared before ten seconds passed.
+priv fn daemon_t_wait_for(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Fs.exists(path) ?? false { return true }
+    }
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn daemon_t_home(base: str) -> str {
+    std.path.join(base, "home")
+}
+
+test "a new chat gets a session, a reply and one unread turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-chat")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = daemon_t_home(std.r#test.TempDir.path(d))
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "", text: "hello" })?
+            assert Core.snapshot().state.chats[0].busy
+            daemon_t_run()
+            assert cid.starts_with("c-")
+            let snap: Snapshot = Core.snapshot()
+            assert snap.state.chats.len() == 1u64
+            let chat: bringcore.Chat = snap.state.chats[0].clone()
+            assert chat.id == cid
+            assert !chat.busy
+            assert chat.unread == 1u64
+            assert !chat.session.is_empty()
+            let texts: u64 = 0u64
+            for t in chat.turns {
+                if t.kind == .AgentText { texts += 1u64 }
+            }
+            assert texts >= 1u64
+        }
+    }
+}
+
+test "messages sent during a turn all go to one next turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-queue")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let home: str = daemon_t_home(std.r#test.TempDir.path(d))
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(2u64), Daemon(home.clone(), []) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "", text: "first" })?
+            scope {
+                let turn = fork { DaemonCtl.work() }
+                // Wait for the first turn's prompt, so the two messages land during it.
+                assert daemon_t_wait_for(std.path.join(home.clone(), "prompts"))
+                let second = try { Core.send(Cmd.Say { chat: cid.clone(), text: "second" })? }
+                let third = try { Core.send(Cmd.Say { chat: cid, text: "third" })? }
+                // The chat already has a turn, so no second one may start beside it.
+                assert !DaemonCtl.work()
+                assert std.tasks.Task.join_ok(move turn)
+                let _ = second?
+                let _ = third?
+            }
+            assert Core.snapshot().state.chats[0].busy
+            daemon_t_run()
+            assert !Core.snapshot().state.chats[0].busy
+            let done: Vec<bringcore.Event> = Core.since(0u64).filter { e => e.kind == .TurnDone }
+            assert done.len() == 2u64
+            let prompts: Vec<str> = std.sys.Fs.read_text(std.path.join(home, "prompts"))?.split("\n=====\n")
+            assert prompts[0].contains("Kevin: first")
+            assert !prompts[1].contains("Kevin: first")
+            assert prompts[1].contains("Kevin: second") && prompts[1].contains("Kevin: third")
+        }
+    }
+}
+
+test "a passing task becomes ready after one turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-taskpass")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let projects: Vec<bringcore.Project> = [daemon_t_project(repo, "demo")]
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), projects) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "demo", text: "go" })?
+            let tid: str = Core.send(Cmd.AddTask { chat: cid.clone(), project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            daemon_t_round(1i64)
+            let snap: Snapshot = Core.snapshot()
+            let task: bringcore.Task = snap.state.tasks[0].clone()
+            assert task.id == tid
+            assert task.state == .Ready
+            assert task.tries == 1u64
+        }
+    }
+}
+
+test "a task whose check fails twice is failed after one retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-taskslow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let projects: Vec<bringcore.Project> = [daemon_t_project(repo, "demo")]
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), projects) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "demo", text: "go" })?
+            let _ = Core.send(Cmd.AddTask { chat: cid, project: "demo", title: "Add", brief: "Do it.", check: "false" })?
+            daemon_t_round(1i64)
+            let snap: Snapshot = Core.snapshot()
+            let task: bringcore.Task = snap.state.tasks[0].clone()
+            assert task.state == .Failed
+            assert task.tries == 2u64
+            assert task.note.len > 0u64
+        }
+    }
+}
+
+test "a rate-limited turn requeues the task without spending a retry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-ratelimit")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let projects: Vec<bringcore.Project> = [daemon_t_project(repo, "demo")]
+        provide { DaemonSourcesFake(3u64), Daemon(home.clone(), projects) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "demo", text: "go" })?
+            let _ = Core.send(Cmd.AddTask { chat: cid, project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            daemon_t_round(1i64)
+            let snap: Snapshot = Core.snapshot()
+            let task: bringcore.Task = snap.state.tasks[0].clone()
+            assert task.state == .Queued
+            assert task.tries == 0u64
+        }
+    }
+}
+
+test "start requeues a task the last daemon left running" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-restart")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let dir: str = daemon_state_dir(home.clone())
+        let _ = (try std.sys.Fs.make_dir_all(dir.clone()))
+        let t: bringcore.Task = daemon_t_task("t-1", "c-1", "demo", "Add", "true")
+        let added: bringcore.Event = bringcore.Event { seq: 0u64, at_ms: 1i64, kind: .TaskAdded, chat: "", task: "", text: std.json.encode(t) }
+        let started: bringcore.Event = bringcore.Event { seq: 0u64, at_ms: 2i64, kind: .TaskStarted, chat: "", task: "t-1", text: "" }
+        daemon_t_seed(dir.clone(), [added, started])
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let _ = DaemonCtl.start()?
+            let snap: Snapshot = Core.snapshot()
+            let task: bringcore.Task = snap.state.tasks[0].clone()
+            assert task.state == .Queued
+        }
+    }
+}
+
+test "start fails a chat a crash left busy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-busychat")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let dir: str = daemon_state_dir(home.clone())
+        let _ = (try std.sys.Fs.make_dir_all(dir.clone()))
+        let made: bringcore.Event = bringcore.Event { seq: 0u64, at_ms: 1i64, kind: .ChatMade, chat: "c-1", task: "", text: "" }
+        let said: bringcore.Event = bringcore.Event { seq: 0u64, at_ms: 2i64, kind: .UserSaid, chat: "c-1", task: "", text: "hi" }
+        daemon_t_seed(dir.clone(), [made, said])
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let _ = DaemonCtl.start()?
+            let snap: Snapshot = Core.snapshot()
+            assert !snap.state.chats[0].busy
+        }
+    }
+}
+
+test "stop marks a queued task stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-stop")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let projects: Vec<bringcore.Project> = [daemon_t_project(base.clone(), "demo")]
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), projects) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "demo", text: "go" })?
+            let tid: str = Core.send(Cmd.AddTask { chat: cid, project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            let _ = Core.send(Cmd.Stop { task: tid })?
+            let snap: Snapshot = Core.snapshot()
+            assert snap.state.tasks[0].state == .Stopped
+        }
+    }
+}
+
+/// An Fs whose writes fail, so an append failure is testable without touching the log.
+priv layer DaemonNoLog(log_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, log_path.clone())
+    }
+    ..
+}
+
+test "a refused append changes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-refused")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let path: str = std.path.join(daemon_state_dir(home.clone()), "events.jsonl")
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []), DaemonNoLog(path.clone()) } {
+            let refused: bool = try { let _ = Core.send(Cmd.NewChat { project: "", text: "hi" })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert refused
+            let snap: Snapshot = Core.snapshot()
+            assert snap.state.chats.len() == 0u64
+            assert snap.state.seq == 0u64
+        }
+    }
+}
+
+test "add task refuses an empty check, an unknown project and personal-context" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-refusals")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let projects: Vec<bringcore.Project> = [daemon_t_project(base.clone(), "demo")]
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), projects) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "demo", text: "go" })?
+            let no_check: bool = try { let _ = Core.send(Cmd.AddTask { chat: cid.clone(), project: "demo", title: "A", brief: "B", check: " " })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert no_check
+            let unknown: bool = try { let _ = Core.send(Cmd.AddTask { chat: cid.clone(), project: "nope", title: "A", brief: "B", check: "true" })?; false } catch { CmdError.NotFound { .. } => true, CmdError.Invalid { .. } => false }
+            assert unknown
+            let personal: bool = try { let _ = Core.send(Cmd.AddTask { chat: cid, project: "personal-context", title: "A", brief: "B", check: "true" })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert personal
+        }
+    }
+}
+
+test "add project refuses a relative path, a path without .git and personal-context" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-project")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        let bare: str = std.path.join(base.clone(), "bare")
+        let _ = (try std.sys.Fs.make_dir_all(bare.clone()))
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let rel: bool = try { let _ = Core.send(Cmd.AddProject { project: bringcore.Project { name: "a", path: "relative" } })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert rel
+            let nogit: bool = try { let _ = Core.send(Cmd.AddProject { project: bringcore.Project { name: "b", path: bare.clone() } })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert nogit
+            let personal: bool = try { let _ = Core.send(Cmd.AddProject { project: bringcore.Project { name: "c", path: "/home/example/personal-context" } })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert personal
+        }
+    }
+}
+
+test "add project accepts a repo and writes the projects file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-projectok")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        let repo: str = daemon_t_repo(base)
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let _ = Core.send(Cmd.AddProject { project: daemon_t_project(repo, "demo") })?
+            let snap: Snapshot = Core.snapshot()
+            assert snap.projects.len() == 1u64
+            let wrote: bool = try { std.sys.Fs.exists(daemon_projects_path(home))? } catch { std.sys.IoError { .. } => false }
+            assert wrote
+        }
+    }
+}
+
+test "set brain refuses agy and gives the lane table's model" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-brain")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "", text: "hi" })?
+            let agy: bool = try { let _ = Core.send(Cmd.SetBrain { chat: cid.clone(), lane: .Agy })?; false } catch { CmdError.Invalid { .. } => true, CmdError.NotFound { .. } => false }
+            assert agy
+            let _ = Core.send(Cmd.SetBrain { chat: cid.clone(), lane: .Zai })?
+            let snap: Snapshot = Core.snapshot()
+            let brain: bringcore.Brain = snap.state.chats[0].brain.clone()
+            assert brain.lane == .Zai
+            assert brain.model == "zai-coding-plan/glm-5.4"
+            assert brain.effort == "low"
+            assert snap.state.chats[0].session.is_empty()
+        }
+    }
+}
+
+test "title, archive, read and note reach the state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-edit")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "", text: "hi" })?
+            let _ = Core.send(Cmd.Title { chat: cid.clone(), title: "Sidebar polish" })?
+            let _ = Core.send(Cmd.Archive { chat: cid.clone(), on: true })?
+            let _ = Core.send(Cmd.Read { chat: cid.clone() })?
+            let _ = Core.send(Cmd.Note { text: "keep it small" })?
+            let snap: Snapshot = Core.snapshot()
+            assert snap.state.chats[0].title == "Sidebar polish"
+            assert snap.state.chats[0].archived
+            assert snap.state.chats[0].unread == 0u64
+            assert snap.state.notes.len() == 1u64
+        }
+    }
+}
+
+test "a message restores an archived chat" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-restore")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "", text: "hi" })?
+            let _ = Core.send(Cmd.Archive { chat: cid.clone(), on: true })?
+            let _ = Core.send(Cmd.Say { chat: cid, text: "back" })?
+            let snap: Snapshot = Core.snapshot()
+            assert !snap.state.chats[0].archived
+        }
+    }
+}
+
+test "pause stops launches, resume allows them again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-pause")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let projects: Vec<bringcore.Project> = [daemon_t_project(repo, "demo")]
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), projects) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "demo", text: "go" })?
+            let _ = Core.send(Cmd.AddTask { chat: cid, project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            let _ = Core.send(Cmd.Pause { on: true })?
+            daemon_t_round(1i64)
+            let snap: Snapshot = Core.snapshot()
+            assert snap.state.tasks[0].state == .Queued
+            let _ = Core.send(Cmd.Pause { on: false })?
+            daemon_t_round(2i64)
+            let snap2: Snapshot = Core.snapshot()
+            assert snap2.state.tasks[0].state == .Ready
+        }
+    }
+}
+
+test "events from the log arrive after the requested seq" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-since")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let _ = Core.send(Cmd.NewChat { project: "", text: "hi" })?
+            let all: Vec<bringcore.Event> = Core.since(0u64)
+            assert all.len() >= 2u64
+            let last: u64 = all[all.len() - 1u64].seq
+            let tail: Vec<bringcore.Event> = Core.since(last)
+            assert tail.len() == 0u64
+        }
+    }
+}
+
+test "the three rules constants match the prompt files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cto: str = std.sys.Fs.read_text("prompts/cto.md")?
+        let lead: str = std.sys.Fs.read_text("prompts/lead.md")?
+        let worker: str = std.sys.Fs.read_text("prompts/worker.md")?
+        assert cto == daemon_CTO_RULES
+        assert lead == daemon_LEAD_RULES
+        assert worker == daemon_WORKER_RULES
+    }
+}
+
+test "a missing task or chat answers not found" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-missing")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let chat: bool = try { let _ = Core.send(Cmd.Title { chat: "c-99", title: "x" })?; false } catch { CmdError.NotFound { .. } => true, CmdError.Invalid { .. } => false }
+            assert chat
+            let task: bool = try { let _ = Core.send(Cmd.Stop { task: "t-99" })?; false } catch { CmdError.NotFound { .. } => true, CmdError.Invalid { .. } => false }
+            assert task
+        }
+    }
+}
+
+test "a brain switch clears the session before the next turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-switch")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let cid: str = Core.send(Cmd.NewChat { project: "", text: "hi" })?
+            daemon_t_run()
+            let snap: Snapshot = Core.snapshot()
+            assert !snap.state.chats[0].session.is_empty()
+            let _ = Core.send(Cmd.SetBrain { chat: cid.clone(), lane: .Free })?
+            let after: Snapshot = Core.snapshot()
+            assert after.state.chats[0].session.is_empty()
+            let _ = Core.send(Cmd.Say { chat: cid, text: "again" })?
+            let snap2: Snapshot = Core.snapshot()
+            assert snap2.state.chats[0].brain.lane == .Free
+        }
+    }
+}
+
+test "a new chat starts on Claude sonnet low" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-default")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        let _ = (try std.sys.Fs.make_dir_all(home.clone()))
+        daemon_t_login(home.clone())
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), []) } {
+            let _ = Core.send(Cmd.NewChat { project: "", text: "hi" })?
+            let snap: Snapshot = Core.snapshot()
+            let brain: bringcore.Brain = snap.state.chats[0].brain.clone()
+            assert brain.lane == .Claude
+            assert brain.model == "sonnet"
+            assert brain.effort == "low"
+        }
+    }
+}
+
+test "stopping a running task ends its agent and keeps it stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-stoprun")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(2u64), Daemon(home.clone(), [project]) } {
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            DaemonCtl.tick(60_000i64)
+            let _ = DaemonCtl.work()
+            let _ = DaemonCtl.work()
+            assert Core.snapshot().state.tasks[0].state == .Running
+            let began: u64 = std.sys.Clock.now()
+            scope {
+                let turn = fork { DaemonCtl.work() }
+                // Wait until the agent has the prompt, so `Stop` reaches a running turn.
+                assert daemon_t_wait_for(std.path.join(home.clone(), "prompts"))
+                // Hold the send's result so the fork is joined on every path.
+                let stop = try { Core.send(Cmd.Stop { task: tid })? }
+                assert std.tasks.Task.join_ok(move turn)
+                let _ = stop?
+            }
+            assert std.sys.Clock.now() - began < 1_800_000_000u64
+            assert Core.snapshot().state.tasks[0].state == .Stopped
+        }
+    }
+}
+
+test "stopping a task ends its check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-stopcheck")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        let checking: str = std.r#test.TempDir.join(d, "checking")?
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "touch '$checking'; sleep 30" })?
+            DaemonCtl.tick(60_000i64)
+            let _ = DaemonCtl.work()
+            let _ = DaemonCtl.work()
+            let began: u64 = std.sys.Clock.now()
+            scope {
+                let turn = fork { DaemonCtl.work() }
+                // Wait until the check is really running, so `Stop` ends it.
+                assert daemon_t_wait_for(checking.clone())
+                // Hold the send's result so the fork is joined on every path.
+                let stop = try { Core.send(Cmd.Stop { task: tid })? }
+                assert std.tasks.Task.join_ok(move turn)
+                let _ = stop?
+            }
+            assert std.sys.Clock.now() - began < 10_000_000_000u64
+            assert Core.snapshot().state.tasks[0].state == .Stopped
+        }
+    }
+}
+
+test "approving merges the work into main once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-approve")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "grep -q x a.txt" })?
+            daemon_t_round(1i64)
+            assert Core.snapshot().state.tasks[0].state == .Ready
+            assert Core.snapshot().state.tasks[0].note.contains("a.txt")
+            assert !std.sys.Fs.read_text(std.path.join(repo, "a.txt"))?.contains("x")
+            let _ = Core.send(Cmd.Approve { task: tid.clone() })?
+            let _ = Core.send(Cmd.Approve { task: tid })?
+            daemon_t_run()
+            assert Core.snapshot().state.tasks[0].state == .Merged
+            assert std.sys.Fs.read_text(std.path.join(repo, "a.txt"))?.contains("x")
+            let merged: Vec<bringcore.Event> = Core.since(0u64).filter { e => e.kind == .TaskMerged }
+            assert merged.len() == 1u64
+        }
+    }
+}
+
+test "a refused merge leaves the task ready with the reason" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-refusal")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            daemon_t_round(1i64)
+            std.sys.write_text(std.path.join(repo, "a.txt"), "the owner is editing this\n")?
+            let _ = Core.send(Cmd.Approve { task: tid.clone() })?
+            daemon_t_run()
+            let t: bringcore.Task = Core.snapshot().state.tasks[0].clone()
+            assert t.state == .Ready
+            assert t.note.starts_with("Not merged: ")
+            assert std.sys.Fs.read_text(std.path.join(repo, "a.txt"))? == "the owner is editing this\n"
+            // It can be approved again once the reason is gone.
+            std.sys.write_text(std.path.join(repo, "a.txt"), "one\n")?
+            let _ = Core.send(Cmd.Approve { task: tid })?
+            daemon_t_run()
+            assert Core.snapshot().state.tasks[0].state == .Merged
+        }
+    }
+}
+
+test "a project set to auto merges without approval" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-auto")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        project.merge = .Auto
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            daemon_t_round(1i64)
+            assert Core.snapshot().state.tasks[0].id == tid
+            assert Core.snapshot().state.tasks[0].state == .Merged
+        }
+    }
+}
+
+test "work that was not committed is not ready" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-nocommit")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(4u64), Daemon(home.clone(), [project]) } {
+            let tid: str = Core.send(Cmd.AddTask { chat: "", project: "demo", title: "Add", brief: "Do it.", check: "true" })?
+            daemon_t_round(1i64)
+            let t: bringcore.Task = Core.snapshot().state.tasks[0].clone()
+            assert t.id == tid
+            assert t.state == .Failed
+            assert t.tries == 2u64
+            assert t.note.contains("No commit")
+            assert std.sys.Fs.read_text(std.path.join(home, "prompts"))?.contains("No commit was made.")
+        }
+    }
+}
+
+test "idle lanes get one planning chat, archived when it ends" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-plan")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
+            daemon_t_round(1i64)
+            let s: bringcore.State = Core.snapshot().state
+            assert s.chats.len() == 1u64
+            assert s.chats[0].title == "Planning"
+            assert s.chats[0].archived
+            assert s.chats[0].brain.lane == .Zai
+            daemon_t_round(2i64)
+            assert Core.snapshot().state.chats.len() == 1u64
+        }
+    }
+}
+
+test "a closing daemon ends its turns and starts nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-close")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(2u64), Daemon(home.clone(), [project]) } {
+            let _ = Core.send(Cmd.NewChat { project: "", text: "hello" })?
+            let began: u64 = std.sys.Clock.now()
+            scope {
+                let turn = fork { DaemonCtl.work() }
+                // Wait until the turn is under way, so `close` has a running turn to end.
+                assert daemon_t_wait_for(std.path.join(home.clone(), "prompts"))
+                DaemonCtl.close()
+                assert std.tasks.Task.join_ok(move turn)
+            }
+            assert std.sys.Clock.now() - began < 1_800_000_000u64
+            // Still busy in the log, so the next start says the turn was cut off.
+            assert Core.snapshot().state.chats[0].busy
+            assert !DaemonCtl.work()
+        }
+    }
+}
+
+test "a missing Claude login fails the turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-daemon-cwd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let base: str = std.r#test.TempDir.path(d)
+        let home: str = daemon_t_home(base)
+        std.sys.Fs.make_dir_all(home)?
+        daemon_t_login(home.clone())
+        let repo: str = daemon_t_repo(base)
+        let project: bringcore.Project = daemon_t_project(repo, "demo")
+        provide { DaemonSourcesFake(0u64), Daemon(home.clone(), [project]) } {
+            std.sys.Fs.remove(std.path.join(home, ".claude/.credentials.json"))?
+            let _ = Core.send(Cmd.NewChat { project: "demo", text: "hello" })?
+            daemon_t_run()
+            let s: Snapshot = Core.snapshot()
+            assert !s.state.chats[0].busy
+            assert s.state.chats[0].unread == 1u64
+            let failed: Vec<bringcore.Event> = Core.since(0u64).filter { e => e.kind == .TurnFailed }
+            assert failed.len() == 1u64 && !failed[0].text.is_empty()
+            let unknown: bool = try { let _ = Core.send(Cmd.NewChat { project: "nope", text: "x" })?; false } catch { CmdError.NotFound { .. } => true, CmdError.Invalid { .. } => false }
+            assert unknown
+        }
+    }
+}
+

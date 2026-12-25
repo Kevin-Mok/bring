@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Installs bring as a systemd user service: builds the release binary with
+# Blood, puts it beside its target and renames it, writes the unit and enables
+# it. No sudo, ever. Tests pass a fake HOME, blood, and systemctl.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: scripts/install [--start] [--off] [--dry-run]
+
+  (no flags)  build and install bring and its user service; do not start it
+  --start     install, then restart the service
+  --off       stop and disable the service and remove the unit; keeps
+              ~/.local/state/bring, ~/.config/bring and the binary
+  --dry-run   print each step and change nothing
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+start=0 off=0 dry=0
+for arg in "$@"; do
+  case $arg in
+    -h|--help) usage; exit 0 ;;
+    --start) start=1 ;;
+    --off) off=1 ;;
+    --dry-run) dry=1 ;;
+    -*) echo "error: unknown option $arg" >&2; exit 2 ;;
+    *) echo "error: unexpected argument: $arg" >&2; exit 2 ;;
+  esac
+done
+if [ $start -eq 1 ] && [ $off -eq 1 ]; then
+  echo "error: cannot combine --start with --off" >&2
+  exit 2
+fi
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+home=${HOME:-}
+[ -n "$home" ] || die "HOME is not set"
+bindir=$home/.local/bin
+target=$bindir/bring
+unitdir=$home/.config/systemd/user
+unit=$unitdir/bring.service
+template=$repo/scripts/bring.service
+state_dir=$home/.local/state/bring
+config_dir=$home/.config/bring
+blood=${BRING_BLOOD:-$home/.blood/bin/blood}
+export BLOOD_CC=${BLOOD_CC:-$repo/scripts/cc}
+systemctl=${BRING_SYSTEMCTL:-systemctl}
+
+# Agents run outside the service manager's default PATH, so build one from
+# where each tool is found right now, plus Node for the Node-based ones.
+unit_path=
+add_dir() {
+  case ":$unit_path:" in
+    *":$1:"*) ;;
+    *) if [ -z "$unit_path" ]; then unit_path=$1; else unit_path=$unit_path:$1; fi ;;
+  esac
+}
+missing=
+for tool in claude codex opencode quotarev git gh bwrap node; do
+  p=$(command -v "$tool" 2>/dev/null || true)
+  if [ -z "$p" ]; then
+    missing="$missing $tool"
+    continue
+  fi
+  d=${p%/*}
+  [ "$d" = "$p" ] && d=.
+  add_dir "$(cd "$d" && pwd)"
+done
+for tool in $missing; do
+  case $tool in
+    node) echo "warning: node is not on PATH; claude, codex and opencode need it" >&2 ;;
+    *) echo "warning: $tool is not on PATH" >&2 ;;
+  esac
+done
+add_dir /usr/bin
+add_dir /bin
+
+service_off() {
+  if [ ! -f "$unit" ]; then
+    echo "bring is not installed as a user service; nothing to remove."
+    exit 0
+  fi
+  if [ "$dry" -eq 1 ]; then
+    echo "would run: $systemctl --user stop bring.service"
+    echo "would run: $systemctl --user disable bring.service"
+    echo "would remove $unit"
+    echo "would run: $systemctl --user daemon-reload"
+    echo "would keep $state_dir, $config_dir and $target"
+    exit 0
+  fi
+  "$systemctl" --user stop bring.service || echo "warning: stop failed; continuing" >&2
+  "$systemctl" --user disable bring.service || echo "warning: disable failed; continuing" >&2
+  rm -f "$unit" || die "cannot remove $unit"
+  echo "removed $unit"
+  "$systemctl" --user daemon-reload || die "$systemctl --user daemon-reload failed"
+  echo "kept $state_dir, $config_dir and $target"
+  exit 0
+}
+
+service_install() {
+  if [ "$dry" -eq 1 ]; then
+    echo "would build the release binary with: $blood build app/bring --release -o <temp beside $target>"
+    echo "would install it at $target"
+    echo "would write $unit from $template"
+    echo "would run: $systemctl --user daemon-reload"
+    echo "would run: $systemctl --user enable bring.service"
+    if [ "$start" -eq 1 ]; then
+      echo "would run: $systemctl --user restart bring.service"
+    else
+      echo "start it later with: systemctl --user start bring"
+    fi
+    exit 0
+  fi
+
+  [ -f "$template" ] || die "missing $template"
+  mkdir -p "$bindir" || die "cannot create $bindir"
+  new_bin=$bindir/.bring.new.$$
+  rm -f "$new_bin"
+  echo "building the release binary with $blood..."
+  (cd "$repo" && { [ -n "${BRING_BLOOD:-}" ] || scripts/vendor; } && "$blood" build app/bring --release -o "$new_bin") || {
+    rm -f "$new_bin"
+    die "blood build failed"
+  }
+  [ -f "$new_bin" ] || die "blood build wrote no binary"
+  chmod 0755 "$new_bin" || { rm -f "$new_bin"; die "cannot chmod $new_bin"; }
+  mv -f "$new_bin" "$target" || die "cannot move $new_bin to $target"
+  echo "installed $target"
+
+  content=$(<"$template")
+  case $content in
+    *@PATH@*) ;;
+    *) die "$template has no @PATH@ placeholder" ;;
+  esac
+  content=${content//@PATH@/$unit_path}
+  mkdir -p "$unitdir" || die "cannot create $unitdir"
+  new_unit=$unitdir/.bring.service.$$
+  printf '%s\n' "$content" >"$new_unit" || die "cannot write $new_unit"
+  mv -f "$new_unit" "$unit" || die "cannot move $new_unit to $unit"
+  echo "wrote $unit"
+
+  "$systemctl" --user daemon-reload || die "$systemctl --user daemon-reload failed"
+  "$systemctl" --user enable bring.service || die "$systemctl --user enable bring.service failed"
+  echo "enabled bring.service"
+  if [ "$start" -eq 1 ]; then
+    "$systemctl" --user restart bring.service || die "$systemctl --user restart bring.service failed"
+    echo "restarted bring.service"
+  else
+    echo "start it with: systemctl --user start bring"
+  fi
+}
+
+if [ "$off" -eq 1 ]; then service_off; else service_install; fi

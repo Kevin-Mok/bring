@@ -1,0 +1,14 @@
+[Unit]
+Description=bring: one place to run every coding agent
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/bring serve
+Environment="PATH=@PATH@"
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

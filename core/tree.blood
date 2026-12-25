@@ -119,6 +119,16 @@ pub fn diff_stat(tree: str) -> str needs { std.sys.Process } fails { Refused } {
     tree_ok(tree, ["diff", "--stat", "--merge-base", "main"])?.stdout.trim()
 }
 
+/// Why a worker's branch cannot be judged yet: files it did not commit, or no commit at all.
+/// Empty when all its work is committed.
+pub fn unfinished(tree: str) -> str needs { std.sys.Process } fails { Refused } {
+    tree_no_nested(tree)?
+    let left: str = tree_ok(tree, ["status", "--porcelain"])?.stdout
+    if !left.trim().is_empty() { return "These files are not committed:\n$left" }
+    if tree_ok(tree, ["rev-list", "--count", "main..HEAD"])?.stdout.trim() == "0" { return "No commit was made." }
+    ""
+}
+
 pub fn land(repo: str, task: str) needs { std.sys.Process } fails { Refused } {
     let branch: str = "bring/$task"
     let tree: str = tree_path_of(repo, branch)?

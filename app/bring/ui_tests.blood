@@ -1,0 +1,357 @@
+/// Tests for the joined terminal app: layout at three widths, focus, keys and the daemon seam.
+namespace bring
+
+priv const UI_TEST_BASE: str = "http://127.0.0.1:7410"
+priv const UI_TEST_TOKEN: str = "agent-1"
+
+priv fn ui_test_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+priv fn ui_test_ctrl(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+}
+
+priv fn ui_test_chat(id: str, title: str, project: str, last_ms: i64, unread: u64) -> bringcore.Chat {
+    bringcore.Chat {
+        id: id.clone(),
+        title: title.clone(),
+        project: project.clone(),
+        last_ms,
+        brain: bringcore.Brain { lane: .Claude, model: "sonnet", effort: "low" },
+        unread,
+    }
+}
+
+priv fn ui_test_task(id: str, title: str, state: bringcore.TaskState) -> bringcore.Task {
+    bringcore.Task {
+        id: id.clone(),
+        chat: "c1",
+        project: "fondly",
+        title: title.clone(),
+        brief: "do the thing",
+        check: "scripts/check",
+        state,
+        lane: .Some(.Od),
+    }
+}
+
+priv fn ui_test_lane(lane: bringcore.Lane, status: bringcore.Status) -> bringcore.LaneQuota {
+    bringcore.LaneQuota { lane, status, five_hour_left: 1.0, week_left: 2.0, model: "sonnet" }
+}
+
+priv fn ui_test_snap(move chats: Vec<bringcore.Chat>, move tasks: Vec<bringcore.Task>) -> Snapshot {
+    let lanes: Vec<bringcore.LaneQuota> = [ui_test_lane(.Od, .UseNow), ui_test_lane(.Claude, .Surplus)]
+    Snapshot { state: bringcore.State { seq: 9u64, chats, tasks }, lanes }
+}
+
+priv fn ui_test_draw(w: Ui, cols: u16, rows: u16) -> tui.TestApp<Msg> {
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw() { mut v => ui_draw(w, mut v) }
+    app
+}
+
+priv fn ui_test_one_chat() -> Ui {
+    let chats: Vec<bringcore.Chat> = [ui_test_chat("c1", "Sidebar polish", "fondly", 300i64, 0u64)]
+    let ui: Ui = ui_new()
+    ui.snap = ui_test_snap(move chats, Vec.new<bringcore.Task>())
+    ui
+}
+
+test "ui_draw_160_shows_sidebar_chat_and_lanes" {
+    let w = ui_test_one_chat()
+    let app = ui_test_draw(w, 160u16, 30u16)
+    assert app.contains("SIDEBAR *")
+    assert app.contains("CHAT")
+    assert app.contains("LANES")
+    assert app.contains("INBOX 0")
+    assert app.contains("Sidebar polish")
+}
+
+test "ui_draw_90_hides_lanes_behind_a_key" {
+    let w = ui_test_one_chat()
+    let app = ui_test_draw(w, 90u16, 24u16)
+    assert app.contains("SIDEBAR *")
+    assert app.contains("CHAT")
+    assert !app.contains("LANES")
+}
+
+test "ui_draw_90_shows_lanes_when_open" {
+    let w = ui_test_one_chat()
+    w.lanes_open = true
+    w.focus = .Lanes
+    let app = ui_test_draw(w, 90u16, 24u16)
+    assert app.contains("LANES *")
+    assert app.contains("INBOX 0")
+    assert !app.contains("SIDEBAR")
+}
+
+test "ui_draw_50_shows_only_the_focused_pane" {
+    let w = ui_test_one_chat()
+    let sidebar_app = ui_test_draw(w, 50u16, 20u16)
+    assert sidebar_app.contains("SIDEBAR *")
+    assert !sidebar_app.contains("CHAT")
+
+    let w2 = ui_test_one_chat()
+    w2.focus = .Chat
+    let chat_app = ui_test_draw(w2, 50u16, 20u16)
+    assert chat_app.contains("CHAT *")
+    assert !chat_app.contains("SIDEBAR")
+}
+
+test "ui_draw_names_bring_serve_when_the_daemon_is_down" {
+    let w = ui_test_one_chat()
+    w.down = true
+    w.why = "connection refused"
+    let app = ui_test_draw(w, 160u16, 30u16)
+    assert app.contains("bring serve")
+    assert app.contains("connection refused")
+}
+
+test "ui_tab_cycles_focus" {
+    let w = ui_test_one_chat()
+    let _ = ui_key(mut w, ui_test_key(terminal.KEY_TAB))
+    assert w.focus == UiFocus.Chat
+    let _ = ui_key(mut w, ui_test_key(terminal.KEY_TAB))
+    assert w.focus == UiFocus.Lanes
+    assert w.lanes_open
+    let _ = ui_key(mut w, ui_test_key(terminal.KEY_TAB))
+    assert w.focus == UiFocus.Sidebar
+}
+
+test "ui_focus_is_marked_in_text" {
+    let w = ui_test_one_chat()
+    w.focus = .Chat
+    let app = ui_test_draw(w, 90u16, 24u16)
+    assert app.contains("CHAT *")
+    assert !app.contains("SIDEBAR *")
+
+    let w2 = ui_test_one_chat()
+    w2.focus = .Lanes
+    w2.lanes_open = true
+    let lanes_app = ui_test_draw(w2, 90u16, 24u16)
+    assert lanes_app.contains("LANES *")
+}
+
+test "ui_enter_on_a_chat_opens_it_and_sends_read" {
+    let w = ui_test_one_chat()
+    let act = ui_key(mut w, ui_test_key(terminal.KEY_ENTER))
+    assert w.chat.chat == "c1"
+    assert w.focus == UiFocus.Chat
+    match act {
+        UiKey.Send { cmd } => match cmd {
+            Cmd.Read { chat } => assert chat == "c1",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "ui_composer_letters_are_text_not_shortcuts" {
+    let w = ui_test_one_chat()
+    w.chat.chat = "c1"
+    w.focus = .Chat
+    let _ = ui_key(mut w, ui_test_key(110u32))
+    let second = ui_key(mut w, ui_test_key(113u32))
+    assert w.chat.input.text() == "nq"
+    match second {
+        UiKey.Quit => assert false,
+        _ => (),
+    }
+}
+
+test "ui_sidebar_search_letters_are_text_until_escape" {
+    let w = ui_test_one_chat()
+    let _ = ui_key(mut w, ui_test_key(47u32))
+    assert w.sidebar.searching
+    let typed = ui_key(mut w, ui_test_key(113u32))
+    assert w.sidebar.search == "q"
+    match typed {
+        UiKey.Quit => assert false,
+        _ => (),
+    }
+    let _ = ui_key(mut w, ui_test_key(terminal.KEY_ESCAPE))
+    assert !w.sidebar.searching
+    assert w.sidebar.search == ""
+    let after = ui_key(mut w, ui_test_key(113u32))
+    assert after is UiKey.Quit
+}
+
+test "ui_loaded_events_fold_into_state" {
+    let events: Vec<bringcore.Event> = [
+        bringcore.Event { seq: 1u64, at_ms: 10i64, kind: .ChatMade, chat: "c1", text: "fondly" },
+        bringcore.Event { seq: 2u64, at_ms: 20i64, kind: .UserSaid, chat: "c1", text: "hello" },
+        bringcore.Event { seq: 3u64, at_ms: 30i64, kind: .AgentText, chat: "c1", text: "hi back" },
+    ]
+    let json: str = std.json.encode<Vec<bringcore.Event>>(events)
+    let w = ui_new()
+    let _ = ui_update(mut w, Msg.Loaded { json })
+    assert w.snap.state.seq == 3u64
+    assert w.snap.state.chats.len() == 1u64
+    assert w.snap.state.chats[0u64].turns.len() == 2u64
+    assert w.now_ms == 30i64
+    assert !w.down
+}
+
+test "ui_loaded_state_replaces_snapshot" {
+    let chats: Vec<bringcore.Chat> = [ui_test_chat("c1", "Sidebar polish", "fondly", 300i64, 0u64)]
+    let projects: Vec<bringcore.Project> = [
+        bringcore.Project { name: "fondly", path: "/home/x/fondly" },
+    ]
+    let snap: Snapshot = Snapshot {
+        state: bringcore.State { seq: 12u64, chats },
+        lanes: [ui_test_lane(.Claude, .UseNow)],
+        projects,
+    }
+    let json: str = std.json.encode<Snapshot>(snap)
+    let w = ui_new()
+    let _ = ui_update(mut w, Msg.Loaded { json })
+    assert w.snap.state.seq == 12u64
+    assert w.snap.lanes.len() == 1u64
+    assert w.snap.projects.len() == 1u64
+}
+
+test "ui_lost_reports_the_daemon_down" {
+    let w = ui_new()
+    let _ = ui_update(mut w, Msg.Lost { why: "connection refused" })
+    assert w.down
+    assert std.text.contains(w.why, "connection refused")
+}
+
+test "ui_fetch_state_decodes_lanes_and_busy" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let chats: Vec<bringcore.Chat> = [ui_test_chat("c1", "Sidebar polish", "fondly", 300i64, 0u64)]
+        chats[0u64].busy = true
+        let state: bringcore.State = bringcore.State { seq: 5u64, chats }
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/state", 200u16, Snapshot {
+            state,
+            lanes: [ui_test_lane(.Od, .UseNow)],
+        })
+        let f = ui_fetch(UI_TEST_BASE, UI_TEST_TOKEN, 0u64, true)
+        assert f.seq == 5u64
+        assert f.busy
+        match f.msg {
+            Msg.Loaded { json } => assert std.text.contains(json, "lanes"),
+            _ => assert false,
+        }
+    }
+}
+
+test "ui_fetch_events_advances_the_mark" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let events: Vec<bringcore.Event> = [
+            bringcore.Event { seq: 6u64, at_ms: 1i64, kind: .AgentText, chat: "c1", text: "more" },
+            bringcore.Event { seq: 7u64, at_ms: 2i64, kind: .TurnDone, chat: "c1" },
+        ]
+        http.ClientStubCtrl.on_json(http.Method.Get, "/v1/events", 200u16, events)
+        let f = ui_fetch(UI_TEST_BASE, UI_TEST_TOKEN, 5u64, false)
+        assert f.seq == 7u64
+        assert !f.busy
+        match f.msg {
+            Msg.Loaded { json } => assert std.text.contains(json, "more"),
+            _ => assert false,
+        }
+    }
+}
+
+test "ui_fetch_reports_down_on_a_transport_error" {
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty().with_default_reply(
+        http.StubReply.Err { kind: http.RequestError.Connect { detail: "refused" } },
+    )
+    provide { http.Client.Stub(config) } {
+        let f = ui_fetch(UI_TEST_BASE, UI_TEST_TOKEN, 0u64, true)
+        assert f.seq == 0u64
+        assert !f.busy
+        match f.msg {
+            Msg.Lost { why } => assert std.text.contains(why, "daemon"),
+            _ => assert false,
+        }
+    }
+}
+
+test "ui_post_paths_cover_every_command" {
+    assert ui_command_path(Cmd.NewChat { project: "", text: "hi" }) == "/v1/chat"
+    assert ui_command_path(Cmd.Title { chat: "c1", title: "t" }) == "/v1/title"
+    assert ui_command_path(Cmd.Archive { chat: "c1", on: true }) == "/v1/archive"
+    assert ui_command_path(Cmd.Read { chat: "c1" }) == "/v1/read"
+    assert ui_command_path(Cmd.Note { text: "n" }) == "/v1/note"
+    assert ui_command_path(Cmd.Say { chat: "c1", text: "x" }) == "/v1/say"
+    assert ui_command_path(Cmd.Stop { task: "t1" }) == "/v1/stop"
+    assert ui_command_path(Cmd.SetBrain { chat: "c1", lane: .Codex }) == "/v1/brain"
+    assert ui_command_path(Cmd.Approve { task: "t1" }) == "/v1/approve"
+    assert ui_command_path(Cmd.Pause { on: true }) == "/v1/pause"
+    assert ui_command_path(Cmd.RemoveProject { name: "p" }) == "/v1/project/remove"
+}
+
+test "ui_post_sends_a_say_body_to_the_stub" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/say", 200u16, "{\"id\":\"\"}")
+        let lost = ui_post(UI_TEST_BASE, UI_TEST_TOKEN, Cmd.Say { chat: "c1", text: "hello" })
+        assert lost is Option.None
+    }
+}
+
+test "ui_post_reports_a_refusal" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/approve", 404u16, "{\"error\":\"no such task\"}")
+        let lost = ui_post(UI_TEST_BASE, UI_TEST_TOKEN, Cmd.Approve { task: "gone" })
+        match lost {
+            Option.Some(Msg.Lost { why }) => assert std.text.contains(why, "no such task"),
+            _ => assert false,
+        }
+    }
+}
+
+test "ui_poll_gap_is_short_while_busy" {
+    assert ui_poll_gap_ns(true) == 100_000_000u64
+    assert ui_poll_gap_ns(false) == 1_000_000_000u64
+}
+
+test "ui_pause_key_sends_pause" {
+    let w = ui_test_one_chat()
+    let act = ui_key(mut w, ui_test_key(112u32))
+    match act {
+        UiKey.Send { cmd } => match cmd {
+            Cmd.Pause { on } => assert on,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "ui_help_key_shows_the_keys" {
+    let w = ui_test_one_chat()
+    let _ = ui_key(mut w, ui_test_key(63u32))
+    assert w.help
+    let app = ui_test_draw(w, 160u16, 30u16)
+    assert app.contains("tab")
+    assert app.contains("q quits")
+}
+
+test "ui_lanes_approval_names_the_task" {
+    let chats: Vec<bringcore.Chat> = [ui_test_chat("c1", "Sidebar polish", "fondly", 300i64, 0u64)]
+    let tasks: Vec<bringcore.Task> = [ui_test_task("t1", "Merge me", .Ready)]
+    let w = ui_new()
+    w.snap = ui_test_snap(move chats, move tasks)
+    w.focus = .Lanes
+    let _ = ui_key(mut w, ui_test_key(97u32))
+    assert w.lanes.confirm == "t1"
+    let act = ui_key(mut w, ui_test_key(terminal.KEY_ENTER))
+    match act {
+        UiKey.Send { cmd } => match cmd {
+            Cmd.Approve { task } => assert task == "t1",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "ui_brain_menu_opens_with_ctrl_b" {
+    let w = ui_test_one_chat()
+    w.chat.chat = "c1"
+    w.focus = .Chat
+    let _ = ui_key(mut w, ui_test_ctrl(98u32))
+    assert w.chat.brains
+    let app = ui_test_draw(w, 160u16, 30u16)
+    assert app.contains("brain")
+}

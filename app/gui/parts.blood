@@ -24,5 +24,633 @@ pub enum GuiMsg {
 @derive(Eq, Show)
 pub struct Gui { chat: str = "", search: str = "", archived: bool = false, draft: str = "", review: str = "" }
 
+// The palette in plans/bring.md. Colour never carries a state on its own: every coloured
+// thing a part draws also has a word beside it.
+const PARTS_BG: u32 = 0x0d1117
+const PARTS_RAISED: u32 = 0x161b22
+const PARTS_BORDER: u32 = 0x30363d
+const PARTS_TEXT: u32 = 0xe6edf3
+const PARTS_QUIET: u32 = 0x8b949e
+const PARTS_ACCENT: u32 = 0x2f81f7
+const PARTS_OK: u32 = 0x3fb950
+const PARTS_WARN: u32 = 0xd29922
+const PARTS_DANGER: u32 = 0xf85149
+
+/// Below this width the parts draw the phone screens.
+const PARTS_PHONE_W: f32 = 700.0
+const PARTS_SIDEBAR_W: f32 = 280.0
+const PARTS_CHAT_MAX_W: f32 = 760.0
+const PARTS_TOUCH_H: f32 = 44.0
+const PARTS_DESK_MSG_H: f32 = 40.0
+const PARTS_PHONE_MSG_H: f32 = 44.0
+const PARTS_DESK_CHAT_H: f32 = 36.0
+const PARTS_PHONE_CHAT_H: f32 = 52.0
+const PARTS_TASK_CAP: u64 = 6u64
+const PARTS_TITLE_MAX: u64 = 40u64
+const PARTS_PHONE_TITLE_MAX: u64 = 34u64
+
 /// Draws one frame. Below 700 px wide it is the phone layout.
-pub fn gui_draw(w: Gui, s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, projects: Vec<bringcore.Project>, now_ms: i64, mut v: ui.View<GuiMsg>) { () }
+pub fn gui_draw(w: Gui, s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, projects: Vec<bringcore.Project>, now_ms: i64, mut v: ui.View<GuiMsg>) {
+    let phone = parts_phone(v.width())
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PARTS_BG, 1.0)) })
+    v.col("gui", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        if phone {
+            if w.chat.is_empty() {
+                parts_phone_home(w, s, mut v)
+            } else {
+                parts_phone_chat(w, s, mut v)
+            }
+        } else {
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                parts_sidebar(w, s, lanes, now_ms, mut v)
+                parts_desktop_chat(w, s, mut v)
+            }
+        }
+    }
+    if !w.review.is_empty() {
+        parts_review(w, s, projects, mut v)
+    }
+}
+
+// ---- pure decisions ---------------------------------------------------------
+
+priv fn parts_phone(width: f32) -> bool {
+    width < PARTS_PHONE_W
+}
+
+/// ASCII lowercase, so title search ignores case.
+priv fn parts_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        let ch: u32 = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+        out.push_scalar(ch)
+    }
+    out
+}
+
+/// One uppercase letter for a chat's project, or `*` for all projects.
+priv fn parts_letter(project: str) -> str {
+    if project.len() == 0u64 { return "*" }
+    let b = project.byte(0u64)
+    let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    std.text.from_scalar(up.to_u32())
+}
+
+/// Cuts `s` at a character boundary and marks the cut with an ellipsis.
+priv fn parts_cut(s: str, max: u64) -> str {
+    if max < 2u64 || s.len() <= max { return s.clone() }
+    let cut = max - 1u64
+    while cut > 0u64 && !s.is_char_boundary(cut) { cut = cut - 1u64 }
+    "${s[0..cut]}…"
+}
+
+priv fn parts_ago(started_ms: i64, now_ms: i64) -> str {
+    if started_ms <= 0i64 || now_ms < started_ms { return "" }
+    let mins = (now_ms - started_ms) / 60_000i64
+    if mins < 1i64 { return "now" }
+    if mins < 60i64 { return "${mins}m" }
+    let hours = mins / 60i64
+    if hours < 24i64 { return "${hours}h" }
+    "${hours / 24i64}d"
+}
+
+priv fn parts_archived_count(s: bringcore.State) -> u64 {
+    let n = 0u64
+    for i in 0..s.chats.len() {
+        if s.chats[i].archived { n += 1u64 }
+    }
+    n
+}
+
+/// Indices of tasks waiting for the owner: ready to merge or failed.
+priv fn parts_inbox_tasks(s: bringcore.State) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(s.tasks.len())
+    for i in 0..s.tasks.len() {
+        let st = s.tasks[i].state
+        if st == .Ready || st == .Failed { out.push(i) }
+    }
+    out
+}
+
+/// Indices of tasks still worth a sidebar row: everything not merged.
+priv fn parts_open_tasks(s: bringcore.State) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(s.tasks.len())
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].state != .Merged { out.push(i) }
+    }
+    out
+}
+
+/// Chats the list shows now: archived or recents, filtered by search, newest activity first.
+/// Ties break on ID so the order is deterministic.
+priv fn parts_visible_chats(s: bringcore.State, w: Gui) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(s.chats.len())
+    let q = parts_lower(w.search)
+    for i in 0..s.chats.len() {
+        let c = s.chats[i]
+        if c.archived != w.archived { continue }
+        if q.len() > 0u64 && !parts_lower(c.title).contains(q) { continue }
+        out.push(i)
+    }
+    out.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let ta = s.chats[a].last_ms
+        let tb = s.chats[b].last_ms
+        if ta > tb { return std.Ordering.Less }
+        if ta < tb { return std.Ordering.Greater }
+        std.text.cmp(s.chats[a].id.clone(), s.chats[b].id.clone())
+    })
+    out
+}
+
+priv fn parts_chat(s: bringcore.State, id: str) -> Option<bringcore.Chat> {
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == id { return .Some(s.chats[i].clone()) }
+    }
+    .None
+}
+
+priv fn parts_task_of(s: bringcore.State, id: str) -> Option<bringcore.Task> {
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].id == id { return .Some(s.tasks[i].clone()) }
+    }
+    .None
+}
+
+priv fn parts_project(projects: Vec<bringcore.Project>, name: str) -> Option<bringcore.Project> {
+    for i in 0..projects.len() {
+        if projects[i].name == name { return .Some(projects[i].clone()) }
+    }
+    .None
+}
+
+priv fn parts_lane_name(lane: bringcore.Lane) -> str {
+    match lane {
+        .Od => "od",
+        .Codex => "codex",
+        .Zai => "zai",
+        .Free => "free",
+        .Claude => "claude",
+        .Agy => "agy",
+        .Go => "go",
+    }
+}
+
+/// The lanes a brain menu offers, in table order. `agy` is left out: its login lives in the
+/// desktop keyring, which the sandbox hides, so it never answers a chat.
+priv fn parts_brain_lanes() -> Vec<bringcore.Lane> {
+    [bringcore.Lane.Od, bringcore.Lane.Codex, bringcore.Lane.Zai, bringcore.Lane.Free, bringcore.Lane.Claude, bringcore.Lane.Go].to_vec()
+}
+
+priv fn parts_status_word(status: bringcore.Status) -> str {
+    match status {
+        .UseNow => "use now",
+        .Surplus => "surplus",
+        .OnPace => "on pace",
+        .Throttle => "throttle",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn parts_status_rgb(status: bringcore.Status) -> u32 {
+    match status {
+        .UseNow => PARTS_OK,
+        .Surplus => PARTS_ACCENT,
+        .OnPace => PARTS_TEXT,
+        .Throttle => PARTS_DANGER,
+        .Unknown => PARTS_QUIET,
+    }
+}
+
+priv fn parts_lane_row(q: bringcore.LaneQuota) -> str {
+    let left = q.five_hour_left
+    let pct = if left > 0.0 { (left + 0.5).to_i64() } else { 0i64 }
+    "${parts_lane_name(q.lane)}  ${parts_status_word(q.status)}  ${pct}%"
+}
+
+priv fn parts_task_word(state: bringcore.TaskState) -> str {
+    match state {
+        .Queued => "queued",
+        .Running => "running",
+        .Checking => "checking",
+        .Ready => "ready",
+        .Failed => "failed",
+        .Stopped => "stopped",
+        .Merged => "merged",
+    }
+}
+
+priv fn parts_task_rgb(state: bringcore.TaskState) -> u32 {
+    match state {
+        .Queued => PARTS_QUIET,
+        .Running => PARTS_ACCENT,
+        .Checking => PARTS_ACCENT,
+        .Ready => PARTS_OK,
+        .Failed => PARTS_DANGER,
+        .Stopped => PARTS_DANGER,
+        .Merged => PARTS_OK,
+    }
+}
+
+/// Approve belongs to work that passed its check and is waiting for the owner.
+priv fn parts_can_approve(t: bringcore.Task) -> bool {
+    t.state == .Ready
+}
+
+/// The label under a chat's title: its project, or all projects, then its model.
+priv fn parts_composer(c: bringcore.Chat) -> str {
+    let proj = if c.project.is_empty() { "all projects" } else { c.project.clone() }
+    "${proj} · ${c.brain.model}"
+}
+
+priv fn parts_draft(draft: str, phone: bool) -> str {
+    if draft.is_empty() { return "Write a message" }
+    let max = if phone { 240u64 } else { 900u64 }
+    parts_cut(draft, max)
+}
+
+/// Indexes of `c.turns` that draw as a message line.
+priv fn parts_chat_rows(c: bringcore.Chat) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(c.turns.len())
+    for i in 0..c.turns.len() {
+        if !parts_message_text(c.turns[i]).is_empty() { out.push(i) }
+    }
+    out
+}
+
+priv fn parts_message_text(e: bringcore.Event) -> str {
+    match e.kind {
+        .UserSaid => "You: ${parts_cut(e.text, 900u64)}",
+        .AgentText => "CTO: ${parts_cut(e.text, 900u64)}",
+        .AgentTool => "Tool: ${parts_cut(e.text, 900u64)}",
+        .TurnFailed => "Failed: ${parts_cut(e.text, 900u64)}",
+        _ => "",
+    }
+}
+
+priv fn parts_message_rgb(kind: bringcore.Kind) -> u32 {
+    match kind {
+        .UserSaid => PARTS_TEXT,
+        .AgentText => PARTS_TEXT,
+        .AgentTool => PARTS_QUIET,
+        .TurnFailed => PARTS_DANGER,
+        _ => PARTS_QUIET,
+    }
+}
+
+/// First `fit` rows of `count`, anchored at the top.
+priv fn parts_rows_top(count: u64, view_h: f32, row_h: f32) -> ui.ListAt {
+    let fit = if row_h > 0.0 { (view_h / row_h).to_u64() + 2u64 } else { count }
+    let end = if fit < count { fit } else { count }
+    ui.ListAt { first: 0u64, end, anchor: 0u64, top: 0.0, sticky: Option.None, count }
+}
+
+/// The last `fit` rows of `count`, so a chat follows its tail.
+priv fn parts_rows_tail(count: u64, view_h: f32, row_h: f32) -> ui.ListAt {
+    let fit = if row_h > 0.0 { (view_h / row_h).to_u64() + 2u64 } else { count }
+    let first = if fit < count { count - fit } else { 0u64 }
+    ui.ListAt { first, end: count, anchor: first, top: 0.0, sticky: Option.None, count }
+}
+
+// ---- styles -----------------------------------------------------------------
+
+priv fn parts_text_style<Msg>(mut v: ui.View<Msg>, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)) })
+}
+
+/// A control's style, carrying its own id so the engine draws the keyboard focus ring there.
+/// Focus is then a ring as well as an ink change, never a colour change on its own.
+priv fn parts_focus_style<Msg>(mut v: ui.View<Msg>, key: str, rgb: u32, alpha: f32, solid: bool) -> ui.StyleId {
+    let id = v.scope_id().child(key)
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(rgb, alpha))
+        radius: 8.0
+        border_w: if solid { 0.0 } else { 1.0 }
+        border: .Some(ui.Color.from_rgb(PARTS_BORDER, 1.0))
+        pad: ui.Insets.xy(12.0, 0.0)
+        color: .Some(ui.Color.from_rgb(if solid || alpha > 0.0 { PARTS_TEXT } else { PARTS_QUIET }, 1.0))
+        focus_for: id
+    })
+}
+
+/// A filled accent control at `key`.
+priv fn parts_primary_box<Msg>(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: ui.Sizing, rgb: u32, move msg: Msg) {
+    let st = parts_focus_style(mut v, key, rgb, 1.0, true)
+    v.button_box(key, label, w, h, st, move msg)
+}
+
+/// A quiet control at `key`: a border and a tinted background rather than a fill.
+priv fn parts_quiet_box<Msg>(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: ui.Sizing, rgb: u32, alpha: f32, move msg: Msg) {
+    let st = parts_focus_style(mut v, key, rgb, alpha, false)
+    v.button_box(key, label, w, h, st, move msg)
+}
+
+// ---- desktop ----------------------------------------------------------------
+
+priv fn parts_sidebar(w: Gui, s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, now_ms: i64, mut v: ui.View<GuiMsg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(PARTS_RAISED, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(PARTS_BORDER, 1.0))
+        pad: ui.Insets.all(12.0)
+    })
+    let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+    v.col("sidebar", ui.Box { w: .Fixed { pt: PARTS_SIDEBAR_W }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        parts_primary_box(mut v, "new", "New chat", .Fill, .Fixed { pt: PARTS_TOUCH_H }, PARTS_ACCENT, .NewChat { project: "", text: "" })
+        let search_label = if w.search.is_empty() { "Search" } else { "Search: ${parts_cut(w.search.clone(), 24u64)}" }
+        parts_quiet_box(mut v, "search", search_label, .Fill, .Fixed { pt: 36.0 }, PARTS_BG, 0.0, .Search { text: "" })
+        let inbox = parts_inbox_tasks(s)
+        if inbox.len() == 0u64 {
+            v.text_box("inbox", "Inbox 0", .Fill, .Fixed { pt: 36.0 }, quiet_t)
+        } else {
+            let first = s.tasks[inbox[0u64]].id.clone()
+            parts_quiet_box(mut v, "inbox", "Inbox ${inbox.len()}", .Fill, .Fixed { pt: 36.0 }, PARTS_WARN, 0.16, .Review { task: first })
+        }
+        parts_quiet_box(mut v, "archived", "Archived ${parts_archived_count(s)}", .Fill, .Fixed { pt: 36.0 }, PARTS_BG, 0.0, .ShowArchived { on: !w.archived })
+        v.text_box("list_head", if w.archived { "Archived" } else { "Recents" }, .Fill, .Fixed { pt: 24.0 }, quiet_t)
+        parts_chat_list(w, s, PARTS_DESK_CHAT_H, mut v)
+        parts_task_list(s, now_ms, mut v)
+        v.spacer("push", .Fill, .Fill)
+        parts_lanes(lanes, mut v)
+    }
+}
+
+priv fn parts_chat_list(w: Gui, s: bringcore.State, row_h: f32, mut v: ui.View<GuiMsg>) {
+    let ids = parts_visible_chats(s, w)
+    if ids.len() == 0u64 {
+        let msg = if w.archived { "No archived chats" } else { "No chats" }
+        v.text_box("no_chats", msg, .Fill, .Fixed { pt: 28.0 }, parts_text_style(mut v, PARTS_QUIET))
+        return
+    }
+    let accent_t = parts_text_style(mut v, PARTS_ACCENT)
+    let text_t = parts_text_style(mut v, PARTS_TEXT)
+    let row_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let at = parts_rows_top(ids.len(), v.vp().h, row_h)
+    v.list("chats", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let c = s.chats[ids[i]]
+            v.row("chat${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                v.text_box("letter", parts_letter(c.project.clone()), .Fixed { pt: 18.0 }, .Hug, accent_t)
+                v.text_box("title", parts_cut(c.title.clone(), PARTS_TITLE_MAX), .Fill, .Hug, text_t)
+                if c.unread > 0u64 { v.text_box("dot", "• unread", .Hug, .Hug, accent_t) }
+            }
+            v.on_click(.Open { chat: c.id.clone() })
+        }
+    }
+}
+
+priv fn parts_task_list(s: bringcore.State, now_ms: i64, mut v: ui.View<GuiMsg>) {
+    let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+    let text_t = parts_text_style(mut v, PARTS_TEXT)
+    v.col("tasks", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text_box("head", "Tasks", .Fill, .Fixed { pt: 24.0 }, quiet_t)
+        let ids = parts_open_tasks(s)
+        if ids.len() == 0u64 {
+            v.text_box("none", "No tasks", .Fill, .Fixed { pt: 28.0 }, quiet_t)
+        } else {
+            let cap = if ids.len() < PARTS_TASK_CAP { ids.len() } else { PARTS_TASK_CAP }
+            for i in 0..cap {
+                let t = s.tasks[ids[i]]
+                let state_t = parts_text_style(mut v, parts_task_rgb(t.state))
+                v.row("task${i}", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center }) { mut v =>
+                    v.text_box("state", parts_task_word(t.state), .Hug, .Hug, state_t)
+                    v.text_box("title", parts_cut(t.title.clone(), 22u64), .Fill, .Hug, text_t)
+                    let ago = parts_ago(t.started_ms, now_ms)
+                    if !ago.is_empty() { v.text_box("ago", ago, .Hug, .Hug, quiet_t) }
+                }
+                v.on_click(.Review { task: t.id.clone() })
+            }
+        }
+    }
+}
+
+priv fn parts_lanes(lanes: Vec<bringcore.LaneQuota>, mut v: ui.View<GuiMsg>) {
+    let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+    v.col("lanes", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text_box("head", "Lanes", .Fill, .Fixed { pt: 24.0 }, quiet_t)
+        if lanes.len() == 0u64 {
+            v.text_box("none", "No lanes", .Fill, .Fixed { pt: 26.0 }, quiet_t)
+        } else {
+            for i in 0..lanes.len() {
+                let q = lanes[i]
+                let st = parts_text_style(mut v, parts_status_rgb(q.status))
+                v.text_box("lane${i}", parts_lane_row(q), .Fill, .Fixed { pt: 26.0 }, st)
+            }
+        }
+    }
+}
+
+priv fn parts_desktop_chat(w: Gui, s: bringcore.State, mut v: ui.View<GuiMsg>) {
+    v.row("chat_zone", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .Center
+        pad: ui.Insets.xy(16.0, 16.0)
+    }) { mut v =>
+        v.col("chat", ui.Box { w: .Fill, max_w: PARTS_CHAT_MAX_W, h: .Fill, gap: 12.0 }) { mut v =>
+            if w.chat.is_empty() {
+                v.text_box("empty", "Select a chat from the sidebar", .Fill, .Hug, parts_text_style(mut v, PARTS_QUIET))
+            } else {
+                match parts_chat(s, w.chat.clone()) {
+                    .None => v.text_box("missing", "This chat is not in the state we have", .Fill, .Hug, parts_text_style(mut v, PARTS_DANGER)),
+                    .Some(c) => parts_chat_children(w, c, false, mut v),
+                }
+            }
+        }
+    }
+}
+
+// ---- phone ------------------------------------------------------------------
+
+priv fn parts_phone_home(w: Gui, s: bringcore.State, mut v: ui.View<GuiMsg>) {
+    let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+    let text_t = parts_text_style(mut v, PARTS_TEXT)
+    v.col("phone_home", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("home", "Home", .Fill, .Hug, text_t)
+            parts_quiet_box(mut v, "search", "Search", .Fixed { pt: 88.0 }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .Search { text: "" })
+        }
+        let inbox = parts_inbox_tasks(s)
+        if inbox.len() == 0u64 {
+            v.text_box("inbox", "Inbox 0", .Fill, .Fixed { pt: PARTS_TOUCH_H }, quiet_t)
+        } else {
+            let first = s.tasks[inbox[0u64]].id.clone()
+            parts_quiet_box(mut v, "inbox", "Inbox ${inbox.len()}", .Fill, .Fixed { pt: PARTS_TOUCH_H }, PARTS_WARN, 0.16, .Review { task: first })
+        }
+        parts_quiet_box(mut v, "archived", "Archived ${parts_archived_count(s)}", .Fill, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .ShowArchived { on: !w.archived })
+        v.text_box("list_head", if w.archived { "Archived" } else { "Recents" }, .Fill, .Fixed { pt: 28.0 }, quiet_t)
+        let ids = parts_visible_chats(s, w)
+        if ids.len() == 0u64 {
+            let msg = if w.archived { "No archived chats" } else { "No chats" }
+            v.text_box("no_chats", msg, .Fill, .Hug, quiet_t)
+        } else {
+            let accent_t = parts_text_style(mut v, PARTS_ACCENT)
+            let row_st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+            let at = parts_rows_top(ids.len(), v.vp().h, PARTS_PHONE_CHAT_H)
+            v.list("chats", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+                for i in at.first..at.end {
+                    let c = s.chats[ids[i]]
+                    v.row("chat${i}", ui.Box { w: .Fill, h: .Fixed { pt: PARTS_PHONE_CHAT_H }, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                        v.text_box("letter", parts_letter(c.project.clone()), .Fixed { pt: 20.0 }, .Hug, accent_t)
+                        v.text_box("title", parts_cut(c.title.clone(), PARTS_PHONE_TITLE_MAX), .Fill, .Hug, text_t)
+                        if c.unread > 0u64 { v.text_box("dot", "• unread", .Hug, .Hug, accent_t) }
+                    }
+                    v.on_click(.Open { chat: c.id.clone() })
+                }
+            }
+        }
+        v.spacer("push", .Fill, .Fill)
+        v.row("bottom", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, align: .Center }) { mut v =>
+            parts_primary_box(mut v, "new", "New chat", .Fixed { pt: 140.0 }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_ACCENT, .NewChat { project: "", text: "" })
+            v.spacer("gap", .Fill, .Fill)
+            let pause_label = if s.paused { "Resume" } else { "Pause" }
+            parts_quiet_box(mut v, "pause", pause_label, .Fixed { pt: 88.0 }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .Pause { on: !s.paused })
+        }
+    }
+}
+
+priv fn parts_phone_chat(w: Gui, s: bringcore.State, mut v: ui.View<GuiMsg>) {
+    v.col("phone_chat", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        match parts_chat(s, w.chat.clone()) {
+            .None => {
+                let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+                v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center }) { mut v =>
+                    parts_quiet_box(mut v, "back", "Back", .Fixed { pt: 72.0 }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .Home)
+                    v.text_box("title", "Chat", .Fill, .Hug, quiet_t)
+                }
+                v.text_box("missing", "This chat is not in the state we have", .Fill, .Hug, quiet_t)
+            }
+            .Some(c) => parts_chat_children(w, c, true, mut v),
+        }
+    }
+}
+
+// ---- one chat ---------------------------------------------------------------
+
+priv fn parts_chat_children(w: Gui, c: bringcore.Chat, phone: bool, mut v: ui.View<GuiMsg>) {
+    let text_t = parts_text_style(mut v, PARTS_TEXT)
+    let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+    let accent_t = parts_text_style(mut v, PARTS_ACCENT)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(PARTS_RAISED, 1.0))
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let head_h: f32 = if phone { 56.0 } else { 48.0 }
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: head_h }, gap: 8.0, align: .Center }) { mut v =>
+        if phone {
+            parts_quiet_box(mut v, "back", "Back", .Fixed { pt: 72.0 }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .Home)
+        }
+        v.text_box("title", parts_cut(c.title.clone(), 64u64), .Fill, .Hug, text_t)
+        v.text_box("project", parts_letter(c.project.clone()), .Hug, .Hug, accent_t)
+    }
+    if c.archived {
+        v.text_box("archived", "Archived", .Fill, .Hug, quiet_t)
+    }
+    let msg_h: f32 = if phone { PARTS_PHONE_MSG_H } else { PARTS_DESK_MSG_H }
+    parts_messages(c, msg_h, mut v)
+    let row_h: f32 = if phone { 64.0 } else { 56.0 }
+    let send_w: f32 = if phone { 64.0 } else { 88.0 }
+    v.row("composer", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        v.text_box("meta", parts_composer(c), .Hug, .Hug, quiet_t)
+        v.spacer("gap", .Fixed { pt: 8.0 }, .Fill)
+        v.text_box("draft", parts_draft(w.draft.clone(), phone), .Fill, .Hug, text_t)
+        parts_primary_box(mut v, "send", "Send", .Fixed { pt: send_w }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_ACCENT, .Say { chat: c.id.clone(), text: w.draft.clone() })
+    }
+    parts_brain(c, phone, mut v)
+}
+
+priv fn parts_messages(c: bringcore.Chat, row_h: f32, mut v: ui.View<GuiMsg>) {
+    let ids = parts_chat_rows(c)
+    if ids.len() == 0u64 {
+        v.text_box("none", "No messages yet", .Fill, .Hug, parts_text_style(mut v, PARTS_QUIET))
+        return
+    }
+    let at = parts_rows_tail(ids.len(), v.vp().h, row_h)
+    v.list("messages", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+        for i in at.first..at.end {
+            let e = c.turns[ids[i]].clone()
+            let st = parts_text_style(mut v, parts_message_rgb(e.kind))
+            v.row("msg${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center }) { mut v =>
+                v.text_box("text", parts_message_text(e), .Fill, .Hug, st)
+            }
+        }
+    }
+}
+
+priv fn parts_brain(c: bringcore.Chat, phone: bool, mut v: ui.View<GuiMsg>) {
+    let lanes = parts_brain_lanes()
+    // The current lane is marked with a star as well as colour.
+    v.row("brain", ui.Box { w: .Fill, h: .Fixed { pt: PARTS_TOUCH_H }, gap: 4.0, align: .Center }) { mut v =>
+        // On the phone the lanes share the row, so six of them never leave the screen.
+        let bw: ui.Sizing = if phone { .Fill } else { .Fixed { pt: 64.0 } }
+        for i in 0..lanes.len() {
+            let lane = lanes[i]
+            let on = lane == c.brain.lane
+            let label = if on { "${parts_lane_name(lane)} *" } else { parts_lane_name(lane) }
+            parts_quiet_box(mut v, "b${i}", label, bw, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .SetBrain { chat: c.id.clone(), lane })
+        }
+    }
+}
+
+// ---- review sheet -----------------------------------------------------------
+
+priv fn parts_review(w: Gui, s: bringcore.State, projects: Vec<bringcore.Project>, mut v: ui.View<GuiMsg>) {
+    let shade = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.55))
+    })
+    let sheet = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(PARTS_RAISED, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(PARTS_BORDER, 1.0))
+        radius: 12.0
+        pad: ui.Insets.all(16.0)
+    })
+    // The sheet is a viewport-sized modal, not a row under the page. A stack hands its `.Fill`
+    // children nothing, so the shade and the centring row are sized to the viewport itself;
+    // otherwise the sheet, and every `.Fill` control in it, is zero wide and cannot be pressed.
+    let vp = v.vp()
+    v.stack("review", ui.Box { w: .Fixed { pt: vp.w }, h: .Fixed { pt: vp.h } }) { mut v =>
+        v.row("review_center", ui.Box { w: .Fixed { pt: vp.w }, h: .Fixed { pt: vp.h }, style: shade, justify: .Center, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("review_sheet", ui.Box { w: .Fill, max_w: 560.0, h: .Hug, gap: 12.0, style: sheet }) { mut v =>
+                match parts_task_of(s, w.review.clone()) {
+                    .None => v.text_box("missing", "Task not found", .Fill, .Hug, parts_text_style(mut v, PARTS_DANGER)),
+                    .Some(t) => parts_review_body(t, projects, mut v),
+                }
+            }
+        }
+    }
+}
+
+priv fn parts_review_body(t: bringcore.Task, projects: Vec<bringcore.Project>, mut v: ui.View<GuiMsg>) {
+    let text_t = parts_text_style(mut v, PARTS_TEXT)
+    let quiet_t = parts_text_style(mut v, PARTS_QUIET)
+
+    v.row("review_head", ui.Box { w: .Fill, h: .Fixed { pt: PARTS_TOUCH_H }, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("name", parts_cut(t.title.clone(), 60u64), .Fill, .Hug, text_t)
+        parts_quiet_box(mut v, "close", "Close", .Fixed { pt: 72.0 }, .Fixed { pt: PARTS_TOUCH_H }, PARTS_BG, 0.0, .Review { task: "" })
+    }
+    v.text_box("where", parts_review_where(t, projects), .Fill, .Hug, quiet_t)
+    v.text_box("note_head", "Note", .Fill, .Hug, quiet_t)
+    let note = if t.note.is_empty() { "No note" } else { t.note.clone() }
+    v.text_box("note", note, .Fill, .Hug, text_t)
+    if parts_can_approve(t) {
+        parts_primary_box(mut v, "approve", "Approve", .Fill, .Fixed { pt: 48.0 }, PARTS_OK, .Approve { task: t.id.clone() })
+    } else {
+        v.text_box("not_ready", "Not ready for approval", .Fill, .Hug, quiet_t)
+    }
+}
+
+/// Where the task sits, including its project's merge rule when we know the project.
+priv fn parts_review_where(t: bringcore.Task, projects: Vec<bringcore.Project>) -> str {
+    let merge = match parts_project(projects, t.project) {
+        .Some(p) => p.merge,
+        .None => bringcore.Merge.Ask
+    }
+    let mw = match merge {
+        .Ask => "ask",
+        .Auto => "auto",
+    }
+    "${t.project} · ${parts_task_word(t.state)} · merge ${mw}"
+}
