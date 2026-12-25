@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Runs many plan cards, keeping the whole machine at LIMIT eco workers. Refills a slot as soon as one frees.
+set -uo pipefail
+usage() { echo 'usage: scripts/swarm CARD...
+  LIMIT=10     most eco workers on this machine, other sessions included
+  MAX_LOAD=12  start nothing while the 1-minute load is above this
+Prints START and END lines. Exit code is the number of cards whose worker failed.'; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; '') usage >&2; exit 2 ;; esac
+cd "$(dirname "$0")/.." || exit 2
+limit=${LIMIT:-10} max_load=${MAX_LOAD:-12}
+logs=${XDG_STATE_HOME:-$HOME/.local/state}/bring-swarm; mkdir -p "$logs"
+declare -A card_of
+failed=0
+workers() { pgrep -fc '^opencode run -m opendesign/' || true; }
+load() { cut -d. -f1 /proc/loadavg; }
+reap() {
+  local pid rc
+  for pid in "${!card_of[@]}"; do
+    kill -0 "$pid" 2>/dev/null && continue
+    wait "$pid"; rc=$?
+    [ $rc -eq 0 ] || failed=$((failed + 1))
+    echo "END ${card_of[$pid]} rc=$rc commits=$(git rev-list --count "main..bring-${card_of[$pid]}" 2>/dev/null) log=$logs/${card_of[$pid]}.log"
+    unset "card_of[$pid]"
+  done
+}
+for card in "$@"; do
+  # Worktrees are made one at a time: Git locks its worktree list.
+  scripts/card "$card" --tree-only >/dev/null || { echo "END $card rc=2 (no worktree)"; failed=$((failed + 1)); continue; }
+  while reap; [ "$(workers)" -ge "$limit" ] || [ "$(load)" -ge "$max_load" ]; do sleep 5; done
+  scripts/card "$card" >"$logs/$card.log" 2>&1 </dev/null &
+  card_of[$!]=$card
+  echo "START $card"
+  sleep 4 # long enough for the new worker to be counted
+done
+while [ ${#card_of[@]} -gt 0 ]; do reap; sleep 5; done
+exit "$failed"
