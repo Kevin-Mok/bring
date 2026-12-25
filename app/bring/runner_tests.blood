@@ -1,0 +1,207 @@
+/// Tests for `app/bring/runner.blood` (card `runner`). They spawn `/bin/sh` only, replay the
+/// recorded fixtures, and send no request to any model, remote or GitHub.
+namespace bring
+
+priv fn runner_test_sh(script: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+/// Runs one turn to its end with the stop flag clear, and returns everything it said.
+priv fn runner_test_run(id: str, lane: bringcore.Lane, script: str) -> Vec<Said> needs { std.sys.Process, std.sys.Clock } {
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
+    run_turn(id, lane, runner_test_sh(script), stop, ch)
+    std.sync.Channel.into_vec(move ch)
+}
+
+/// Counts terminal results, whether the last one is terminal, and the last failure's text.
+priv fn runner_test_summary(xs: Vec<Said>) -> (u64, bool, str) {
+    let terms: u64 = 0u64
+    let last_term: bool = false
+    let failed: str = ""
+    for x in xs {
+        if x.out is .Done | .Failed(_) {
+            terms += 1u64
+            last_term = true
+            failed = if x.out is .Failed(msg) { msg.clone() } else { "" }
+        } else {
+            last_term = false
+        }
+    }
+    (terms, last_term, failed)
+}
+
+/// Waits for `pid` to stop existing, so a SIGKILL that lands a moment late still counts.
+priv fn runner_test_gone(pid: u64) -> bool needs { std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop (turn: u64 = 0u64) {
+        let alive: bool = try {
+            std.sys.Process.kill(pid, 0i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !alive { break true }
+        if turn >= 200u64 { break false }
+        std.tasks.sleep(std.time.millis(10i64))?
+        continue(turn + 1u64)
+    }
+}
+
+test "a recorded fixture for each lane ends with exactly one terminal event" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let lanes: [bringcore.Lane; 4] = [.Claude, .Codex, .Od, .Agy]
+        let files: [str; 4] = [
+            "tests/fixtures/claude.jsonl",
+            "tests/fixtures/codex.jsonl",
+            "tests/fixtures/opencode.jsonl",
+            "tests/fixtures/agy.jsonl",
+        ]
+        for i in 0u64..4u64 {
+            let xs: Vec<Said> = runner_test_run("turn-one", lanes[i], "cat ${files[i]}")
+            assert xs.len() >= 1u64
+            for x in xs {
+                assert x.id == "turn-one"
+            }
+            let summary = runner_test_summary(xs)
+            assert summary.0 == 1u64
+            assert summary.1
+        }
+    }
+}
+
+test "a nonzero exit without Done reports the last 20 stderr lines" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let script: str = ""
+        for i in 1u64..=30u64 {
+            script.push("echo L${i} >&2\n")
+        }
+        script.push("exit 3\n")
+        let xs: Vec<Said> = runner_test_run("turn-two", .Claude, script)
+        let summary = runner_test_summary(xs)
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("L30")
+        assert summary.2.contains("L11")
+        assert !summary.2.contains("L10")
+        assert !summary.2.contains("L9")
+    }
+}
+
+test "an empty stderr still names the exit it ended on" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let xs: Vec<Said> = runner_test_run("turn-four", .Claude, "exit 4")
+        let summary = runner_test_summary(xs)
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("no stderr")
+    }
+}
+
+test "exit 0 without Done is a failure off the agy lane" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let xs: Vec<Said> = runner_test_run("turn-three", .Claude, "printf 'not json\n'")
+        let summary = runner_test_summary(xs)
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("Done")
+    }
+}
+
+test "an agy turn that exits 0 without Done ends with Done" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let xs: Vec<Said> = runner_test_run("turn-five", .Agy, "printf 'hello fixture\n'; exit 0")
+        let summary = runner_test_summary(xs)
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.is_empty()
+    }
+}
+
+test "a program that cannot start reports one failure instead of trapping" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
+        run_turn("turn-six", .Claude, std.sys.command("/nonexistent/bring-runner-nope"), stop, ch)
+        let xs: Vec<Said> = std.sync.Channel.into_vec(move ch)
+        let summary = runner_test_summary(xs)
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("spawn")
+    }
+}
+
+test "a turn already stopped spawns nothing" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-runner-stop")?
+        defer { std.r#test.TempDir.close_quiet(move d) }
+        let marker: str = std.r#test.TempDir.join(d, "ran")?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+        let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
+        run_turn("turn-seven", .Claude, runner_test_sh("touch '$marker'"), stop, ch)
+        let xs: Vec<Said> = std.sync.Channel.into_vec(move ch)
+        assert !std.sys.Fs.exists(marker)?
+        let summary = runner_test_summary(xs)
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("stop")
+    }
+}
+
+test "stop sends SIGTERM and ends a cooperative turn well before the grace runs out" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
+        let began: u64 = std.sys.Clock.now()
+        let joined = scope {
+            let worker = fork {
+                std.tasks.sleep(std.time.millis(200i64))?
+                stop.store(true, std.sync.Ordering.SeqCst)
+            }
+            run_turn("turn-eight", .Claude, runner_test_sh("trap 'exit 0' TERM; while :; do sleep 0.05; done"), stop, ch)
+            std.tasks.Task.join(move worker)
+        }
+        let spent: u64 = std.sys.Clock.now() - began
+        let xs: Vec<Said> = std.sync.Channel.into_vec(move ch)
+        joined?
+        let summary = runner_test_summary(xs)
+        assert spent < 3_000_000_000u64
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("stop")
+    }
+}
+
+test "a child that ignores SIGTERM is killed as a group after the grace" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bring-runner-group")?
+        defer { std.r#test.TempDir.close_quiet(move d) }
+        let pidfile: str = std.r#test.TempDir.join(d, "child.pid")?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let ch: std.sync.Channel<Said> = std.sync.Channel.new<Said>(0u64)
+        let began: u64 = std.sys.Clock.now()
+        let joined = scope {
+            let worker = fork {
+                std.tasks.sleep(std.time.millis(200i64))?
+                stop.store(true, std.sync.Ordering.SeqCst)
+            }
+            run_turn("turn-nine", .Claude, runner_test_sh("sleep 60 & echo $$! > '$pidfile'; trap '' TERM; while :; do sleep 0.05; done"), stop, ch)
+            std.tasks.Task.join(move worker)
+        }
+        let spent: u64 = std.sys.Clock.now() - began
+        let xs: Vec<Said> = std.sync.Channel.into_vec(move ch)
+        joined?
+        let text: str = std.sys.Fs.read_text(pidfile)?
+        let pid: u64 = std.num.parse_u64(text.trim())?
+        let gone: bool = runner_test_gone(pid)?
+        assert gone
+        let summary = runner_test_summary(xs)
+        assert spent >= 4_000_000_000u64
+        assert spent < 9_000_000_000u64
+        assert summary.0 == 1u64
+        assert summary.1
+        assert summary.2.contains("stop")
+    }
+}

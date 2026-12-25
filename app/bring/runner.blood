@@ -6,5 +6,218 @@ namespace bring
 @derive(Eq, Show)
 pub struct Said { id: str, out: bringcore.Out }
 
+/// stderr lines kept for a failure message, as the card asks.
+priv const runner_STDERR_LINES: u64 = 20u64
+/// How long a silent child is left alone before its wait is polled again.
+priv const runner_POLL_NS: u64 = 50_000_000u64
+/// A short timed stderr read, so a child filling its stderr pipe never blocks us.
+priv const runner_STDERR_NS: u64 = 1_000_000u64
+/// The grace a stopped child gets after SIGTERM before its group is killed.
+priv const runner_GRACE_NS: u64 = 5_000_000_000u64
+/// `SIGTERM`, the same number on Linux and Darwin. `std.sys` has no constant for it.
+priv const runner_SIGTERM: i32 = 15i32
+
 /// Runs `cmd` until it exits or `stop` is set. Sends each result to `to`. Always ends with `Done` or `Failed`.
-pub fn run_turn(id: str, lane: bringcore.Lane, cmd: std.sys.Command, stop: std.sync.Atomic<bool>, to: std.sync.Channel<Said>) needs { std.sys.Process, std.sys.Clock } { () }
+pub fn run_turn(id: str, lane: bringcore.Lane, cmd: std.sys.Command, stop: std.sync.Atomic<bool>, to: std.sync.Channel<Said>) needs { std.sys.Process, std.sys.Clock } {
+    if stop.load(std.sync.Ordering.SeqCst) {
+        runner_send(to, id, .Failed("stopped before the turn started"))
+        return
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        e => {
+            runner_send(to, id, .Failed("spawn: ${e.kind.message()}"))
+            .None
+        },
+    }
+    match move spawned {
+        .None => (),
+        .Some(child) => runner_stream(id, lane, child, stop, to),
+    }
+}
+
+/// Reads a running child to its end, then turns the ending into one last `Said`.
+priv fn runner_stream(id: str, lane: bringcore.Lane, move child: std.sys.IoChild, stop: std.sync.Atomic<bool>, to: std.sync.Channel<Said>) needs { std.sys.Process } {
+    // The prompt travels as an argument, so nothing reads this pipe. Codex waits for its EOF.
+    child.close_stdin()
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let errbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let errlines: Vec<str> = Vec.new()
+    let ended: bool = false
+    let stopped: bool = false
+    let io_msg: str = ""
+    let fin: Option<std.sys.Exit> = loop {
+        let out_n: u64 = try { child.read_stdout_within(mut pending, runner_POLL_NS)? } catch {
+            // A quiet child is not a failed child: the poll timeout is how we wait.
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) { io_msg = "read: ${kind.message()}" }
+                0u64
+            },
+        }
+        if io_msg.len > 0u64 { break .None }
+        for line in move runner_take_lines(mut pending) {
+            runner_deliver(lane, line, to, id, mut ended)
+        }
+        let err_n: u64 = try { child.read_stderr_within(mut errbuf, runner_STDERR_NS)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if err_n > 0u64 {
+            runner_absorb(mut errbuf, mut errlines)
+        }
+        if stop.load(std.sync.Ordering.SeqCst) {
+            stopped = true
+            let pid: u32 = child.pid()
+            if pid > 0u32 {
+                let _ = (try std.sys.Process.kill(pid.to_u64(), runner_SIGTERM)).ok()
+            }
+            break (try { child.wait_within(runner_GRACE_NS)? } catch {
+                std.sys.IoError { .. } => .None,
+            })
+        }
+        if out_n == 0u64 && err_n == 0u64 {
+            let now: Option<std.sys.Exit> = try { child.try_wait()? } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if now is .Some(_) { break now }
+        }
+    }
+    // A last line with no trailing newline still counts, then the group is reaped.
+    if runner_rest_line(mut pending) is .Some(line) {
+        runner_deliver(lane, line, to, id, mut ended)
+    }
+    loop {
+        let n: u64 = try { child.read_stderr_within(mut errbuf, runner_STDERR_NS)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0u64 { break }
+        runner_absorb(mut errbuf, mut errlines)
+    }
+    if runner_rest_line(mut errbuf) is .Some(line) {
+        errlines.push(line)
+        runner_trim(mut errlines)
+    }
+    child.abort()
+    if ended { return }
+    if stopped {
+        runner_send(to, id, .Failed("stopped"))
+        return
+    }
+    if io_msg.len > 0u64 {
+        runner_send(to, id, .Failed(io_msg))
+        return
+    }
+    match fin {
+        .None => runner_send(to, id, .Failed("turn ended with no exit status")),
+        .Some(ex) => {
+            if runner_ok(ex) {
+                if lane is .Agy {
+                    runner_send(to, id, .Done)
+                } else {
+                    runner_send(to, id, .Failed("turn ended at exit 0 without Done"))
+                }
+            } else {
+                runner_send(to, id, .Failed(runner_exit_note(ex, errlines)))
+            }
+        },
+    }
+}
+
+/// Sends one parsed result and notes a terminal one, so the turn never ends twice.
+priv fn runner_deliver(lane: bringcore.Lane, line: str, to: std.sync.Channel<Said>, id: str, mut ended: bool) {
+    for out in move runner_parse(lane, line) {
+        if out is .Done | .Failed(_) { ended = true }
+        runner_send(to, id, out)
+    }
+}
+
+/// The lane's own parser, so one runner serves all seven lanes.
+priv fn runner_parse(lane: bringcore.Lane, line: str) -> Vec<bringcore.Out> {
+    match lane {
+        .Claude => bringcore.claude_line(line),
+        .Codex => bringcore.codex_line(line),
+        .Agy => bringcore.agy_line(line),
+        _ => bringcore.opencode_line(line),
+    }
+}
+
+/// Pushes one item, dropping it when the reader is gone. The daemon owns that decision.
+priv fn runner_send(to: std.sync.Channel<Said>, id: str, out: bringcore.Out) {
+    let item: Said = Said { id: id.clone(), out: out.clone() }
+    match to.send(move item) {
+        .Ok(_) => (),
+        .Err(e) => { let _ = e },
+    }
+}
+
+/// Complete lines currently in `b`; an unterminated tail stays for the end of the turn.
+priv fn runner_take_lines(mut b: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    loop {
+        let view: [u8] = b.view_of()
+        let nl: u64 = std.bytes.find_byte(view, 0u64, view.len, 10u8)
+        if nl >= view.len { break }
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nl)
+        raw.push_bytes(view[0u64..nl])
+        let text: str = std.bytes.Bytes.into_str_lossy(move raw)
+        b.consume(nl + 1u64)
+        if !text.is_empty() { lines.push(text) }
+    }
+    lines
+}
+
+/// The unterminated tail as its own line, so no output is lost at EOF.
+priv fn runner_rest_line(mut b: std.bytes.Bytes) -> Option<str> {
+    let n: u64 = b.len()
+    if n == 0u64 { return .None }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    raw.push_bytes(b.view_of()[0u64..n])
+    let text: str = std.bytes.Bytes.into_str_lossy(move raw)
+    b.clear()
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+/// Takes complete stderr lines into `lines`, keeping only the newest few.
+priv fn runner_absorb(mut b: std.bytes.Bytes, mut lines: Vec<str>) {
+    for line in move runner_take_lines(mut b) {
+        lines.push(line)
+    }
+    runner_trim(mut lines)
+}
+
+/// Drops the oldest stderr lines, so a chatty child cannot grow the failure message.
+priv fn runner_trim(mut lines: Vec<str>) {
+    if lines.len() > runner_STDERR_LINES {
+        let keep: Vec<str> = lines.slice(lines.len() - runner_STDERR_LINES, lines.len())
+        lines.clear()
+        for line in move keep {
+            lines.push(line)
+        }
+    }
+}
+
+priv fn runner_ok(ex: std.sys.Exit) -> bool {
+    match ex {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// The failure text: the exit, then the last stderr lines.
+priv fn runner_exit_note(ex: std.sys.Exit, lines: Vec<str>) -> str {
+    let note: str = "exit ${std.text.show(ex)}"
+    let start: u64 = 0u64
+    if lines.len() > runner_STDERR_LINES {
+        start = lines.len() - runner_STDERR_LINES
+    }
+    if start >= lines.len() {
+        note.push(": no stderr")
+        return note
+    }
+    note.push(": ")
+    for i in start..lines.len() {
+        if i > start { note.push("\n") }
+        note.push(lines[i])
+    }
+    note
+}
