@@ -15,4 +15,4 @@ tree=.worktrees/bring-$card
 "$tree/scripts/vendor"
 [ "${1:-}" != --tree-only ] || { echo "$root/$tree"; exit 0; }
 export PATH="$HOME/.blood/bin:$PATH"
-exec handoff-sa plans/bring.md "$card" --dir "$root/$tree" "$@"
+exec nice -n 10 handoff-sa plans/bring.md "$card" --dir "$root/$tree" "$@"
