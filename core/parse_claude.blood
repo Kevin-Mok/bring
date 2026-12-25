@@ -2,4 +2,147 @@
 /// The card `parse-claude` in plans/bring.md holds the full contract.
 namespace bringcore
 
-pub fn claude_line(s: str) -> Vec<Out> { [] }
+/// One line of `claude -p --output-format stream-json`. Never fails: anything that is not a
+/// recognised event gives an empty list.
+pub fn claude_line(s: str) -> Vec<Out> {
+    let src: Vec<u8> = std.bytes.of_str(s)
+    match try { claude_outs(src.view_of())? } catch { std.json.Bad { .. } => .None } {
+        .Some(outs) => outs,
+        .None => [],
+    }
+}
+
+priv fn claude_outs(src: [u8]) -> Option<Vec<Out>> fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    if !(root.kind()? is .Object) { return .None }
+    let what: str = claude_str(root, "type")?
+    if what == "system" {
+        if claude_str(root, "subtype")? != "init" { return .None }
+        return match root.opt_str("session_id")? {
+            .Some(id) => {
+                let outs: Vec<Out> = []
+                outs.push(Out.Session(move id))
+                .Some(outs)
+            },
+            .None => .None,
+        }
+    }
+    if what == "result" {
+        let outs: Vec<Out> = []
+        if claude_flag(root, "is_error")? { outs.push(Out.Failed(claude_str(root, "result")?)) }
+        else { outs.push(Out.Done) }
+        return .Some(outs)
+    }
+    if what != "assistant" { return .None }
+    claude_assistant(root)?
+}
+
+priv fn claude_assistant(root: std.json.Cursor) -> Option<Vec<Out>> fails { std.json.Bad } {
+    let msg: std.json.Cursor = root.field("message")?
+    let outs: Vec<Out> = []
+    match msg.opt_field("content")? {
+        .Some(content) => {
+            if content.kind()? is .Array {
+                let it: std.json.Cursor = content
+                loop {
+                    match it.next_elem()? {
+                        .None => break,
+                        .Some(el) => claude_block(el, mut outs)?,
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    match msg.opt_field("usage")? {
+        .Some(usage) => {
+            let used: u64 = claude_count(usage, "input_tokens")?
+                + claude_count(usage, "cache_read_input_tokens")?
+                + claude_count(usage, "cache_creation_input_tokens")?
+            if used > 0u64 { outs.push(Out.Usage(used)) }
+        },
+        .None => {},
+    }
+    .Some(outs)
+}
+
+/// One entry of `message.content`. Text and tools are reported; thinking and results are not.
+priv fn claude_block(el: std.json.Cursor, mut outs: Vec<Out>) fails { std.json.Bad } {
+    let what: str = claude_str(el, "type")?
+    if what == "text" {
+        match el.opt_str("text")? {
+            .Some(t) => outs.push(Out.Text(move t)),
+            .None => {},
+        }
+    } else if what == "tool_use" {
+        let name: str = claude_str(el, "name")?
+        if !name.is_empty() {
+            let detail: str = match el.opt_field("input")? {
+                .Some(input) => claude_detail(input)?,
+                .None => "",
+            }
+            outs.push(Out.Tool(claude_tool_line(name, detail)))
+        }
+    }
+}
+
+/// `bash cat note.txt`, and just the tool's name when the input holds no string.
+priv fn claude_tool_line(name: str, detail: str) -> str {
+    let head: str = name.ascii_lower_str()
+    if detail.is_empty() { return head }
+    let short: str = claude_short(detail)
+    "$head $short"
+}
+
+/// The interesting argument of a tool: a known key first, then any string. Empty when none.
+priv fn claude_detail(input: std.json.Cursor) -> str fails { std.json.Bad } {
+    for key in ["file_path", "path", "command", "pattern", "url", "query", "description"] {
+        let v: str = claude_str(input, key)?
+        if !v.is_empty() { return v }
+    }
+    let it: std.json.Cursor = input
+    loop {
+        match it.next_field()? {
+            .None => break,
+            .Some(f) => {
+                if f.value.kind()? is .Str {
+                    let v: str = f.value.as_str()?
+                    if !v.is_empty() { return v }
+                }
+            },
+        }
+    }
+    ""
+}
+
+/// At most 100 bytes of detail, so one tool stays one short line.
+priv fn claude_short(s: str) -> str {
+    if s.len() <= 100u64 { return s.clone() }
+    let cut: u64 = s.floor_char_boundary(97u64)
+    let head: str = s[0..cut]
+    "$head..."
+}
+
+/// A string field, or empty when it is missing, null or not a string.
+priv fn claude_str(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => "",
+        .Some(v) => if v.kind()? is .Str { v.as_str()? } else { "" },
+    }
+}
+
+/// A count field, or zero when it is missing, null or not a number.
+priv fn claude_count(obj: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => 0u64,
+        .Some(v) => if v.kind()? is .Number { v.as_u64() ?? 0u64 } else { 0u64 },
+    }
+}
+
+/// A bool field, false when it is missing or not a bool.
+priv fn claude_flag(obj: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => false,
+        .Some(v) => if v.kind()? is .Bool { v.as_bool()? } else { false },
+    }
+}

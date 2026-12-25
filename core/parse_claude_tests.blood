@@ -1,0 +1,108 @@
+/// Tests for `core/parse_claude.blood`: one line of `claude -p --output-format stream-json`.
+namespace bringcore
+
+/// The recorded fixture lines, one per output line.
+priv fn claude_fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text: str = std.sys.Fs.read_text("tests/fixtures/$name")?
+    text.lines()
+}
+
+test "the recorded run gives a session, a tool, usage, text and done" {
+    provide { std.sys.SystemFs } {
+        let lines: Vec<str> = claude_fixture("claude.jsonl")?
+        assert lines.len() == 6
+
+        let opened: Vec<Out> = claude_line(lines[0])
+        assert opened.len() == 1
+        assert opened[0] == Out.Session("f3117b40-37fe-4b21-9f22-def28d995eb8")
+
+        let tool: Vec<Out> = claude_line(lines[1])
+        assert tool.len() == 2
+        assert tool[0] == Out.Tool("bash cat note.txt")
+        assert tool[1] == Out.Usage(41426)
+
+        assert claude_line(lines[2]) == []
+        assert claude_line(lines[3]) == []
+
+        let said: Vec<Out> = claude_line(lines[4])
+        assert said.len() == 2
+        assert said[0] == Out.Text("hello fixture")
+        assert said[1] == Out.Usage(41488)
+
+        assert claude_line(lines[5]) == [Out.Done]
+    }
+}
+
+test "the recorded failed run says why and skips an empty usage" {
+    provide { std.sys.SystemFs } {
+        let lines: Vec<str> = claude_fixture("claude_fail.jsonl")?
+        assert lines.len() == 3
+
+        let opened: Vec<Out> = claude_line(lines[0])
+        assert opened.len() == 1
+        assert opened[0] == Out.Session("79a3f0a9-7f57-4873-b5b9-4afc95ea0839")
+
+        let said: Vec<Out> = claude_line(lines[1])
+        assert said.len() == 1
+        if said[0] is .Text(t) { assert t.contains("no-such-model") } else { assert false }
+
+        let ended: Vec<Out> = claude_line(lines[2])
+        assert ended.len() == 1
+        if ended[0] is .Failed(why) {
+            assert why.contains("no-such-model")
+            assert why.contains("--model")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a half line, junk, an unknown type and a bare object give nothing" {
+    assert claude_line("") == []
+    assert claude_line("not json") == []
+    assert claude_line("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"cut") == []
+    assert claude_line("{\"type\":\"rate_limit_event\"}") == []
+    assert claude_line("{\"type\":\"whatever\",\"text\":\"hi\"}") == []
+    assert claude_line("{}") == []
+}
+
+test "text and tools come before usage and thinking is skipped" {
+    let line: str = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/main.rs\"}},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\"}}],\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":3}}}"
+    let outs: Vec<Out> = claude_line(line)
+    assert outs.len() == 4
+    assert outs[0] == Out.Text("one")
+    assert outs[1] == Out.Tool("edit src/main.rs")
+    assert outs[2] == Out.Tool("bash ls -la")
+    assert outs[3] == Out.Usage(6)
+}
+
+test "a tool keeps its name and finds the first string in an unusual input" {
+    let line: str = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"WebFetch\",\"input\":{\"url\":\"https://example.com/a\"}},{\"type\":\"tool_use\",\"name\":\"Custom\",\"input\":{\"n\":4,\"note\":\"x\"}}]}}"
+    let outs: Vec<Out> = claude_line(line)
+    assert outs.len() == 2
+    assert outs[0] == Out.Tool("webfetch https://example.com/a")
+    assert outs[1] == Out.Tool("custom x")
+}
+
+test "a tool line is short and usage is skipped when it is zero" {
+    let command: str = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let line: str = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"$command\"}}],\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}"
+    let outs: Vec<Out> = claude_line(line)
+    assert outs.len() == 1
+    if outs[0] is .Tool(t) {
+        assert t.starts_with("bash 0123")
+        assert t.len() <= 105
+        assert t.ends_with("...")
+    } else {
+        assert false
+    }
+}
+
+test "usage alone still counts and a non-init system line says nothing" {
+    let usage_only: str = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}"
+    let outs: Vec<Out> = claude_line(usage_only)
+    assert outs.len() == 1
+    assert outs[0] == Out.Usage(7)
+    assert claude_line("{\"type\":\"system\",\"subtype\":\"other\"}") == []
+    assert claude_line("{\"type\":\"system\",\"subtype\":\"init\"}") == []
+}
