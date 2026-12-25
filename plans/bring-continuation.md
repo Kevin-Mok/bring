@@ -88,6 +88,18 @@ Keep the existing interfaces in bring.md. Preserve all assertions and thresholds
   `BRING_BIN="$PWD/bring" scripts/prove --port 7419`. Commit as
   `fix(bring): reach the loopback daemon`. A worker, not the orchestrator,
   writes this code.
+- [ ] **kill-restart**. The other real failure from the integrated gate. The
+  proof's throwaway repo is `git init` on an unborn `master`, so
+  `bringcore.unfinished` (`git rev-list --count main..HEAD`) and `main_sha`
+  (`git rev-parse main`) cannot resolve `main`; the task fails after its fake
+  turns instead of staying Queued, and the row wants chat turns intact, a
+  queued task and its worktree kept. Fix `scripts/prove` to create the project
+  as `git init -q -b main` with one base commit, keeping every row assertion
+  and threshold as written. Add a `prove_test.sh` check if the setup can be
+  observed there. Require `scripts/prove_test.sh` exit 0 with at least 62
+  passed and a real `BRING_BIN="$PWD/bring" scripts/prove --port 7419` run at
+  load under 12 with `PASS kill-restart`; record the load. Commit as
+  `test(prove): give the proof project a main commit`.
 - [ ] **integrated-gate**. Orchestrator only, on main: the commands under "Verification
   and delivery", plus `node --test web/page_test.mjs` and `scripts/phone_test.sh`.
   `scripts/prove` must show 7 PASS, no FAIL and no SKIP. Rerun once when the machine was
