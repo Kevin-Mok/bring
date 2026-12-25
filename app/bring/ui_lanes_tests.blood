@@ -266,5 +266,17 @@ test "lanes_long_diff_is_cut_to_the_overlay_and_stays_on_screen" {
     let app = lanes_test_run(snap, Lanes { confirm: "r1" }, 40u16, 12u16)
     assert app.contains("10 files changed")
     assert app.contains("enter approve")
+    assert app.contains("3 more lines")
 }
 
+
+test "lanes_x_rejects_or_dismisses_only_from_the_sheet" {
+    let tasks = Vec.new<bringcore.Task>()
+    tasks.push(lanes_test_task("r1", "Merge me", "fondly", .Ready, .None, "1 file"))
+    let snap = lanes_test_snap(Vec.new<bringcore.LaneQuota>(), tasks)
+    let w = Lanes {}
+    assert lanes_key(mut w, snap, lanes_test_key('x')).is_none()
+    w.confirm = "r1"
+    assert lanes_key(mut w, snap, lanes_test_key('x')) == .Some(Msg.Send { cmd: Cmd.Stop { task: "r1" } })
+    assert w.confirm == ""
+}

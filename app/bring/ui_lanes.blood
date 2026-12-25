@@ -184,10 +184,12 @@ priv fn lanes_draw_confirm(t: bringcore.Task, mut v: tui.View<Msg>) {
     // Leave a row of the screen above and below the sheet, and never ask for more than 8 note lines.
     let cap = std.num.max(if screen_h > 10u64 { std.num.min(screen_h - 10u64, 8u64) } else { 1u64 }, 1u64)
     let shown = std.num.min(lines.len(), cap)
+    // The owner must know when the summary is not all there.
+    if lines.len() > shown { lines[shown - 1u64] = "... ${lines.len() - shown + 1u64} more lines" }
     let outer_h = std.num.min(9u64 + shown, screen_h)
     let title_ink = if t.state == .Ready { th.warn.foreground } else { th.danger.foreground }
     let heading = if t.state == .Ready { "approve" } else { "failed" }
-    let hint = if t.state == .Ready { "enter approve   esc cancel" } else { "esc close" }
+    let hint = if t.state == .Ready { "enter approve   x reject   esc cancel" } else { "x dismiss   esc close" }
     v.overlay("lanes-confirm", tui.Overlay {
         width: tui.Sizing.fixed(outer_w.to_u16()),
         height: tui.Sizing.fixed(outer_h.to_u16()),
@@ -197,7 +199,7 @@ priv fn lanes_draw_confirm(t: bringcore.Task, mut v: tui.View<Msg>) {
     }) { mut v =>
         v.text(heading, foreground: title_ink, bold: true, width: .Fill)
         v.text_untrusted(t.title, foreground: th.title.foreground, bold: true, width: .Fill)
-        v.text("${t.id} ${t.project}", foreground: th.faint.foreground, dim: true, width: .Fill)
+        v.text_untrusted("${t.id} ${t.project}", foreground: th.faint.foreground, dim: true, width: .Fill)
         v.divider(foreground: th.border)
         for k in 0..shown {
             v.text_untrusted(lines[k], foreground: th.text.foreground, width: .Fill)
@@ -288,6 +290,12 @@ priv fn lanes_key_press(mut w: Lanes, s: bringcore.State, code: u32, mods: u8, k
                     return .Some(Msg.Send { cmd: Cmd.Approve { task: id } })
                 }
             }
+        }
+        // Stopping a finished task takes it out of the inbox. Its worktree stays.
+        if !ctrl && lanes_is_char(code, key, 'x') {
+            let id = w.confirm.clone()
+            w.confirm = ""
+            return .Some(Msg.Send { cmd: Cmd.Stop { task: id } })
         }
         return .None
     }
