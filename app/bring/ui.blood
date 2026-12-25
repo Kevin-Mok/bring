@@ -1,0 +1,6 @@
+/// The terminal app: sidebar, chat and lanes in one window.
+/// The card `tui-join` in plans/bring.md holds the full contract.
+namespace bring
+
+/// Opens the UI against the daemon at `base`. Returns the exit code.
+pub fn run_ui(base: str, token: str) -> u8 { 1 }

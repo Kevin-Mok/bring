@@ -1,0 +1,9 @@
+/// `bring serve`: tokens, the projects file and the HTTP listener around the daemon.
+/// The card `daemon-loop` in plans/bring.md holds the full contract.
+namespace bring
+
+/// Serves on 127.0.0.1:`port` until SIGINT or SIGTERM. Returns the exit code.
+pub fn serve(home: str, port: u16) -> u8 { 1 }
+
+/// The owner token when it can be read, else the agent token, else empty.
+pub fn read_token(home: str) -> str needs { std.sys.Fs } { "" }

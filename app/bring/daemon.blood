@@ -1,0 +1,3 @@
+/// The daemon: owns the state, starts agents and answers `Core`.
+/// The card `daemon-loop` in plans/bring.md holds the full contract.
+namespace bring

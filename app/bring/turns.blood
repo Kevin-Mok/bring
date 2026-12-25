@@ -1,0 +1,18 @@
+/// The words sent to agents, and what a failed turn means for its lane.
+/// The card `turn-text` in plans/bring.md holds the full contract.
+namespace bring
+
+/// The whole prompt for one turn of a chat.
+pub fn chat_prompt(s: bringcore.State, lanes: Vec<bringcore.LaneQuota>, chat: str, rules: str) -> str { "" }
+
+/// The whole prompt for a worker. `failure` is what the last check printed, or empty.
+pub fn worker_prompt(t: bringcore.Task, rules: str, failure: str) -> str { "" }
+
+/// The prompt for a planning chat that should fill `slots` free workers.
+pub fn plan_prompt(s: bringcore.State, projects: Vec<bringcore.Project>, slots: u64) -> str { "" }
+
+/// Whether a failed turn's text says the lane is out of quota.
+pub fn rate_limited(why: str) -> bool { false }
+
+/// `q` with every lane that is still resting at `now_ms` set to `Throttle`.
+pub fn with_rests(q: Vec<bringcore.LaneQuota>, rests: Vec<(bringcore.Lane, i64)>, now_ms: i64) -> Vec<bringcore.LaneQuota> { q }
